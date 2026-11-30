@@ -9,6 +9,12 @@ export async function request(resource, { token, headers, ...options } = {}) {
     }
     const error = new Error("Код ошибки HTTP: " + response.status);
     error.status = response.status;
+    if (response.headers.get("Content-Type")?.includes("application/json")) {
+      const details = await response.json().catch(() => null);
+      error.field = details?.field;
+      error.detail = details?.error;
+      error.payload = details;
+    }
     throw error;
   }
   return response;

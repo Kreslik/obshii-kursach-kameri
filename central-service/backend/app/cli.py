@@ -22,23 +22,34 @@ AUTHOR_LOGIN = "demo_seed_author"
 TYPE_NAME = "Демонстрационный обход"
 
 
+def create_operator(login: str, password: str, role: str) -> None:
+    if not login.strip() or not password:
+        raise click.ClickException("Введите логин и пароль.")
+    session = get_session()
+    with session.begin():
+        created = session.scalar(insert(User).values(
+            login=login, full_name=login, role=role,
+            password_hash=generate_password_hash(password),
+        ).on_conflict_do_nothing(index_elements=[User.login]).returning(User.id))
+        if created is None:
+            raise click.ClickException("Логин уже занят.")
+    click.echo(f"Учётная запись {login} создана.")
+
+
 def register_commands(app: Flask) -> None:
     @app.cli.command("create-dispatcher")
     @click.argument("login")
     @click.password_option()
     def create_dispatcher(login: str, password: str) -> None:
         """Создать учётную запись диспетчера локального стенда."""
-        if not login.strip() or not password:
-            raise click.ClickException("Введите логин и пароль.")
-        session = get_session()
-        with session.begin():
-            created = session.scalar(insert(User).values(
-                login=login, full_name=login, role="dispatcher",
-                password_hash=generate_password_hash(password),
-            ).on_conflict_do_nothing(index_elements=[User.login]).returning(User.id))
-            if created is None:
-                raise click.ClickException("Логин уже занят.")
-        click.echo(f"Учётная запись {login} создана.")
+        create_operator(login, password, "dispatcher")
+
+    @app.cli.command("create-admin")
+    @click.argument("login")
+    @click.password_option()
+    def create_admin(login: str, password: str) -> None:
+        """Создать администратора справочников на локальном стенде."""
+        create_operator(login, password, "admin")
 
     @app.cli.command("seed-demo")
     def seed_demo() -> None:

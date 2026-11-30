@@ -18,6 +18,6 @@ def authenticate_node(session: Session, raw_id: str, api_key: str) -> EdgeNode:
     node = session.scalar(
         select(EdgeNode).where(EdgeNode.id == node_id, EdgeNode.is_active).with_for_update(read=True)
     )
-    if node is None or not check_password_hash(node.api_key_hash, api_key):
+    if node is None or not node.api_key_hash or not check_password_hash(node.api_key_hash, api_key):
         raise invalid
     return node

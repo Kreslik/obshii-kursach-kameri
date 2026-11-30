@@ -42,7 +42,7 @@ export function startAlertStream({onReady, onReconnect, onAlert, onUpdate}) {
       } else if (event.type === "alert") {
         onAlert(event.id, event.substation_id);
       } else if (event.type === "update" || event.type === "sync") {
-        onUpdate(event.substation_id);
+        onUpdate(event.substation_id, event);
       }
     };
     socket.onclose = scheduleRetry;

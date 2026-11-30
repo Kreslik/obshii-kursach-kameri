@@ -1,7 +1,7 @@
 import { element } from "./monitoring.js";
 
 export const requestStatuses = {
-  pending: "Ожидает подтверждения",
+  pending: "Запланирована",
   active: "Активна",
   closed: "Закрыта",
   rejected: "Отклонена",

@@ -20,8 +20,10 @@ from confluent_kafka import Consumer, ConsumerGroupTopicPartitions, Producer, To
 from confluent_kafka.admin import AdminClient
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from werkzeug.exceptions import Unauthorized
 
 from app.alerts.models import Alert
+from app.auth.node_keys import authenticate_node
 from app.audit.models import AuditLog
 from app.access_requests.models import AccessRequest
 from app.catalog.models import Camera, EdgeNode, RequestType, RoiZone, Substation
@@ -203,7 +205,7 @@ class KafkaEventsTest(unittest.TestCase):
                 request(1, at-hour, at+hour, substation_id=20),
                 request(2, at-2*hour, at-hour),
                 request(3, at-hour, at+hour, deleted_at=at),
-                request(4, at-hour, at+hour, status="pending"),
+                request(4, at-hour, at+hour, status="rejected"),
                 request(5, at+hour, at+2*hour),
             ])
         self.publish(self.detections, "10:1", first)
@@ -219,10 +221,11 @@ class KafkaEventsTest(unittest.TestCase):
         self.publish(self.detections, "10:1", matched)
         self.publish(self.detections, "10:1", plain)
         end = first | {"id": str(uuid4()), "detected_time": (at+hour).isoformat()}
-        # Заявка №5 начинается в конце проверяемого интервала. Исключим её,
-        # чтобы проверить включительность valid_to у №7.
+        # Заявка №5 начинается в конце проверяемого интервала. Удалим её,
+        # чтобы проверить включительность valid_to у №7. Статус closed сам
+        # по себе не исключает заявку из обработки поздней детекции.
         with Session(self.engine) as session, session.begin():
-            session.get(AccessRequest, 5).status = "closed"
+            session.get(AccessRequest, 5).deleted_at = at
         self.publish(self.detections, "10:1", end)
         self.await_commits()
         with Session(self.engine) as session, session.begin():
@@ -235,6 +238,38 @@ class KafkaEventsTest(unittest.TestCase):
             self.assertEqual(results, {UUID(first["id"]): None, UUID(plain["id"]): None,
                                        UUID(matched["id"]): 7, UUID(end["id"]): 7})
             self.assertEqual(session.scalars(select(Alert)).one().detection.event_uuid, UUID(first["id"]))
+
+    def test_expired_closed_request_matches_late_detection(self):
+        self.start_consumer()
+        start = datetime.fromisoformat("2026-01-01T10:00:00+03:00")
+        end = datetime.fromisoformat("2026-01-01T12:00:00+03:00")
+        with Session(self.engine) as session, session.begin():
+            session.add(User(id=1, login="operator", full_name="test", password_hash="test", role="dispatcher"))
+            session.add(RequestType(id=1, name="обход"))
+            session.flush()
+            session.add(AccessRequest(
+                id=1, substation_id=10, created_by=1, type_id=1, status="closed",
+                responsible="бригада", people_count=1, valid_from=start, valid_to=end,
+            ))
+            session.add(AuditLog(
+                event_uuid=uuid4(), action="access_request.auto_closed",
+                entity_type="access_request", entity_id=1,
+                details={"previous_status": "active", "new_status": "closed"},
+            ))
+
+        first = self.detection() | {"detected_time": "2026-01-01T11:59:00+03:00"}
+        second = self.detection() | {"detected_time": "2026-01-01T12:01:00+03:00"}
+        self.publish(self.detections, "10:1", first)
+        self.publish(self.detections, "10:1", second)
+        self.await_commits()
+        with Session(self.engine) as session:
+            rows = session.scalars(select(Detection).order_by(Detection.detected_at)).all()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0].matched_request_id, 1)
+            self.assertIsNone(rows[1].matched_request_id)
+            alert = session.scalars(select(Alert)).one()
+            self.assertEqual(alert.detection_id, rows[1].id)
+            self.assertEqual(alert.status, "new")
 
     def test_historical_audit_and_unassigned_camera(self):
         body = self.detection()
@@ -294,8 +329,56 @@ class KafkaEventsTest(unittest.TestCase):
             self.assertEqual((node.status, node.last_heartbeat_at), ("online", datetime.fromisoformat(newer)))
             self.assertEqual(session.get(EdgeNode, 110).last_heartbeat_at, datetime.fromisoformat(sent["Time"]))
             self.assertIsNone(session.get(Camera, (10, 1)).status_at)
-            for model in (Alert, Detection, AuditLog):
+            for model in (Alert, Detection):
                 self.assertEqual(session.scalar(select(func.count()).select_from(model)), 0)
+            self.assertEqual(session.scalar(select(func.count()).select_from(AuditLog)
+                                            .where(AuditLog.action == "kafka.rejected")), 4)
+
+    def test_register_equipment_and_preserve_assignment(self):
+        with Session(self.engine) as s, s.begin():
+            s.get(EdgeNode, 110).name = "Узел 77"
+        self.start_consumer()
+        now = "2026-11-25T13:00:00Z"
+        body = {"id": str(uuid4()), "Sender": 10, "Camera_id": 2, "Time": now, "Viable": True, "node_id": 77}
+        self.publish(self.status, "10:2", body)
+        self.publish(self.status, "10:2", body)
+        self.await_commits()
+        with Session(self.engine) as s, s.begin():
+            node = s.get(EdgeNode, 77)
+            self.assertEqual((node.name, node.status, node.last_heartbeat_at, node.api_key_hash),
+                             ("Узел 77 (2)", "offline", None, None))
+            with self.assertRaises(Unauthorized):
+                authenticate_node(s, "77", "unused")
+            cam = s.get(Camera, (10, 2))
+            self.assertEqual((cam.name, cam.node_id, cam.status, cam.rtsp_url), ("Камера 2", 77, "online", None))
+            node.name = "Узел с ручным именем"
+            cam.name = "Ворота"
+        self.publish(self.heartbeat, "77", {"node_id": 77, "Sender": 10, "Time": now})
+        self.publish(self.heartbeat, "88", {"node_id": 88, "Sender": 10, "Time": now})
+        self.publish(self.heartbeat, "77", {"node_id": 77, "Sender": 20, "Time": now})
+        self.publish(self.heartbeat, "89", {"node_id": 89, "Sender": 99, "Time": now})
+        unbound = {k: v for k, v in body.items() if k != "node_id"}
+        self.publish(self.status, "10:2", unbound | {"id": str(uuid4()), "Viable": False, "Time": "2026-11-25T12:00:00Z"})
+        self.publish(self.status, "20:2", unbound | {"id": str(uuid4()), "Sender": 20})
+        self.publish(self.status, "20:3", body | {"id": str(uuid4()), "Sender": 20, "Camera_id": 3})
+        self.publish(self.status, "10:2", body | {"id": str(uuid4()), "node_id": 999})
+        self.publish(self.status, "99:2", unbound | {"id": str(uuid4()), "Sender": 99})
+        self.publish(self.status, "10:2", body | {"node_id": 110})  # конфликт содержимого при том же UUID
+        self.await_commits()
+        with Session(self.engine) as s:
+            cam = s.get(Camera, (10, 2))
+            self.assertEqual((cam.node_id, cam.name, cam.status, cam.status_at),
+                             (77, "Ворота", "online", datetime.fromisoformat(now)))
+            self.assertIsNone(s.get(Camera, (20, 2)).node_id)
+            self.assertIsNone(s.get(Camera, (20, 3)))
+            self.assertIsNone(s.get(EdgeNode, 89))
+            self.assertIsNone(s.get(EdgeNode, 999))
+            node = s.get(EdgeNode, 77)
+            self.assertEqual((node.substation_id, node.name, node.status), (10, "Узел с ручным именем", "online"))
+            self.assertEqual((s.get(EdgeNode, 88).name, s.get(EdgeNode, 88).last_heartbeat_at),
+                             ("Узел 88", datetime.fromisoformat(now)))
+            counts = dict(s.execute(select(AuditLog.action, func.count()).group_by(AuditLog.action)).all())
+            self.assertEqual(counts, {"camera.status": 3, "kafka.rejected": 6})
 
     def test_concurrent_heartbeats_keep_max_time(self):
         barrier = Barrier(2)

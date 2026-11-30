@@ -60,6 +60,33 @@ h1 { font-size: clamp(1.6rem, 2.8vw, 2.45rem); line-height: 1.15; letter-spacing
 .primary:disabled { cursor: wait; opacity: .7; }
 .form-error, #shell-error { color: #9e352d; font-size: .9rem; margin: .5rem 0 0; }
 .form-error:empty, #shell-error:empty { margin: 0; height: 0; }
+.request-page-actions { display: flex; justify-content: flex-end; margin-block-end: 1rem; }
+.request-create { margin: 0; justify-content: center; }
+.request-open { padding: .2rem .35rem; border: 0; background: transparent; color: #175a5a; font-weight: 650; text-decoration: underline; }
+.request-open:hover { color: #104746; }
+.request-details { padding: 1.25rem; border: 1px solid #d6e0df; border-radius: .6rem; background: white; }
+.request-details h2 { margin-block-end: .75rem; }
+.request-detail-line { margin: .65rem 0; }
+.request-detail-actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-block-start: 1.25rem; }
+.request-editor {
+  width: min(44rem, calc(100% - 2rem)); max-height: min(90vh, 52rem); overflow: auto;
+  padding: clamp(1rem, 3vw, 2rem); border: 1px solid #9fb1b2; border-radius: .7rem;
+  color: #182d33; background: white; box-shadow: 0 1rem 3rem #102d3340;
+}
+.request-editor::backdrop { background: #102d3378; }
+.request-editor h2 { margin-block-end: 1rem; }
+.request-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1rem; margin: 0; padding: 0; border: 0; }
+.request-fields legend { margin-block-end: .5rem; font-weight: 650; }
+.request-form-field { display: grid; align-content: start; gap: .3rem; font-weight: 600; }
+.request-form-field input, .request-form-field select, .request-form-field textarea {
+  width: 100%; min-height: 2.9rem; padding: .55rem .7rem; border: 1px solid #82989a;
+  border-radius: .35rem; color: inherit; background: white; font-size: max(1rem, 1em);
+}
+.request-form-field textarea { min-height: 6rem; resize: vertical; }
+.request-form-field:has(textarea) { margin-block-start: 1rem; }
+.request-form-field input:user-invalid, .request-form-field select:user-invalid { border-color: #9e352d; }
+.request-editor .primary { margin: 0; justify-content: center; }
+@media (max-width: 42rem) { .request-fields { grid-template-columns: 1fr; } }
 @media (max-width: 64rem) {
   .app-header { gap: .6rem 1rem; }
   .app-header nav { width: 100%; order: 1; }

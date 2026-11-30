@@ -1,11 +1,11 @@
-"""Начальная схема PostgreSQL центрального сервиса."""
+"""Единственный базовый снимок финальной схемы PostgreSQL."""
 
 from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql as pg
 
 
-revision = "0001_central_schema"
+revision = "0007_equipment_registration"
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -41,8 +41,11 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("substation_id", sa.Integer(), sa.ForeignKey("substations.id"), nullable=False),
         sa.Column("name", sa.String(), nullable=False),
-        sa.Column("api_key_hash", sa.String(), nullable=False),
-        sa.Column("status", sa.Enum("online", "offline", name="node_status"), nullable=False, server_default="offline"),
+        sa.Column("api_key_hash", sa.String(), nullable=True),
+        sa.Column(
+            "status", sa.Enum("online", "offline", name="node_status"),
+            nullable=False, server_default="offline",
+        ),
         sa.Column("last_heartbeat_at", sa.DateTime(timezone=True)),
         sa.Column("model_version", sa.String()),
         sa.Column("software_version", sa.String()),
@@ -50,16 +53,37 @@ def upgrade() -> None:
         sa.UniqueConstraint("substation_id", "name", name="uq_edge_nodes_station_name"),
         sa.UniqueConstraint("id", "substation_id", name="uq_edge_nodes_id_station"),
     )
+    op.execute("""
+        CREATE FUNCTION next_edge_node_id() RETURNS integer LANGUAGE plpgsql VOLATILE
+        SET search_path FROM CURRENT AS $$
+        DECLARE candidate integer;
+        BEGIN
+            LOOP
+                candidate := nextval('edge_nodes_id_seq');
+                PERFORM pg_advisory_xact_lock('edge_nodes'::regclass::integer, candidate);
+                IF NOT EXISTS (SELECT 1 FROM edge_nodes WHERE id = candidate) THEN
+                    RETURN candidate;
+                END IF;
+            END LOOP;
+        END;
+        $$
+    """)
+    op.alter_column("edge_nodes", "id", server_default=sa.text("next_edge_node_id()"))
     op.create_table(
         "cameras",
-        sa.Column("id", sa.Integer(), primary_key=True),
-        sa.Column("substation_id", sa.Integer(), sa.ForeignKey("substations.id"), nullable=False),
+        sa.Column("substation_id", sa.Integer(), sa.ForeignKey("substations.id"), primary_key=True),
+        sa.Column("camera_id", sa.Integer(), primary_key=True, autoincrement=False),
         sa.Column("node_id", sa.Integer()),
         sa.Column("name", sa.String(), nullable=False),
-        sa.Column("rtsp_url", sa.String(), nullable=False),
+        sa.Column("rtsp_url", sa.String(), nullable=True),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
-        sa.Column("status", sa.Enum("online", "offline", name="camera_status"), nullable=False, server_default="offline"),
+        sa.Column(
+            "status", sa.Enum("online", "offline", name="camera_status"),
+            nullable=False, server_default="offline",
+        ),
         sa.Column("last_frame_at", sa.DateTime(timezone=True)),
+        sa.Column("status_at", sa.DateTime(timezone=True)),
+        sa.CheckConstraint("camera_id > 0", name="ck_cameras_local_id_positive"),
         sa.ForeignKeyConstraint(
             ["node_id", "substation_id"], ["edge_nodes.id", "edge_nodes.substation_id"],
             name="fk_cameras_node_station",
@@ -68,9 +92,14 @@ def upgrade() -> None:
     op.create_table(
         "roi_zones",
         sa.Column("id", sa.Integer(), primary_key=True),
-        sa.Column("camera_id", sa.Integer(), sa.ForeignKey("cameras.id"), nullable=False),
+        sa.Column("substation_id", sa.Integer(), nullable=False),
+        sa.Column("camera_id", sa.Integer(), nullable=False),
         sa.Column("name", sa.String(), nullable=False),
         sa.Column("polygon", pg.JSONB(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["substation_id", "camera_id"], ["cameras.substation_id", "cameras.camera_id"],
+            name="fk_roi_zones_camera",
+        ),
     )
     op.create_table(
         "access_requests",
@@ -93,7 +122,8 @@ def upgrade() -> None:
         sa.CheckConstraint("people_count > 0", name="ck_access_requests_people_count"),
     )
     op.create_index(
-        "ix_access_requests_station_status_from", "access_requests", ["substation_id", "status", "valid_from"]
+        "ix_access_requests_station_status_from", "access_requests",
+        ["substation_id", "status", "valid_from"],
     )
     op.execute("""
         CREATE FUNCTION touch_access_request() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -112,16 +142,21 @@ def upgrade() -> None:
         "detections",
         sa.Column("id", sa.BigInteger(), primary_key=True),
         sa.Column("event_uuid", pg.UUID(), nullable=False, unique=True),
-        sa.Column("camera_id", sa.Integer(), sa.ForeignKey("cameras.id"), nullable=False),
+        sa.Column("substation_id", sa.Integer(), nullable=False),
+        sa.Column("camera_id", sa.Integer(), nullable=False),
         sa.Column("roi_id", sa.Integer(), sa.ForeignKey("roi_zones.id")),
         sa.Column("matched_request_id", sa.Integer(), sa.ForeignKey("access_requests.id")),
         sa.Column("detected_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("received_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("person_count", sa.SmallInteger(), nullable=False),
         sa.Column("confidence", sa.REAL(), nullable=False),
-        sa.Column("frame_key", sa.String(), nullable=False),
+        sa.Column("file", sa.String(), nullable=False),
         sa.CheckConstraint("confidence BETWEEN 0 AND 1", name="ck_detections_confidence"),
         sa.CheckConstraint("person_count > 0", name="ck_detections_person_count"),
+        sa.ForeignKeyConstraint(
+            ["substation_id", "camera_id"], ["cameras.substation_id", "cameras.camera_id"],
+            name="fk_detections_camera",
+        ),
     )
     op.create_table(
         "alerts",
@@ -136,10 +171,12 @@ def upgrade() -> None:
             nullable=False, server_default="new",
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("received_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("processed_at", sa.DateTime(timezone=True)),
+        sa.UniqueConstraint("detection_id", name="uq_alerts_detection_id"),
     )
-    op.create_index("ix_alerts_station_status_created", "alerts", ["substation_id", "status", "created_at"])
+    op.create_index(
+        "ix_alerts_station_status_created", "alerts", ["substation_id", "status", "created_at"]
+    )
     op.create_table(
         "audit_log",
         sa.Column("id", sa.BigInteger(), primary_key=True),
@@ -177,6 +214,7 @@ def downgrade() -> None:
     op.drop_table("roi_zones")
     op.drop_table("cameras")
     op.drop_table("edge_nodes")
+    op.execute("DROP FUNCTION next_edge_node_id()")
     op.drop_table("request_types")
     op.drop_table("substations")
     op.drop_table("users")

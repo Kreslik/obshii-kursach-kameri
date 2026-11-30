@@ -42,7 +42,7 @@ function navigate() {
     if (active === key) link.setAttribute("aria-current", "page");
     nav.append(link);
   }
-  show(pages.get(active));
+  show(pages.get(active), operator);
   if (current === dispatcher) dispatcher.attachStream(startAlertStream);
 }
 

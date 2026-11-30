@@ -4,6 +4,7 @@ import logging
 import json
 import os
 import signal
+from time import monotonic
 from threading import Event
 
 from confluent_kafka import Consumer, KafkaError, KafkaException
@@ -14,6 +15,7 @@ from redis import Redis
 from redis.exceptions import RedisError
 
 from ..db import get_database_url, load_models
+from ..access_requests.service import advance_due_requests
 from ..monitoring.heartbeat import record_heartbeat
 from ..realtime import ALERT_CHANNEL
 from .events import record_rejection, store_event
@@ -58,39 +60,49 @@ def run(stopping: Event) -> None:
     try:
         consumer.subscribe(topics)
         log.info("Группа %s читает %s", group, ", ".join(topics))
+        next_request_check = 0.0
         while not stopping.is_set():
             message = consumer.poll(1)
-            if message is None:
-                continue
-            if message.error():
+            if message is not None and message.error():
                 raise KafkaException(message.error())
             notification = None
-            try:
-                with sessions.begin() as session:
-                    if message.topic() == heartbeat:
-                        try:
+            if message is not None:
+                try:
+                    with sessions.begin() as session:
+                        if message.topic() == heartbeat:
                             station = record_heartbeat(session, *decode_heartbeat(message.key(), message.value()))
                             if station is not None:
                                 notification = {"type": "update", "substation_id": station}
-                        except InvalidEvent as exc:
-                            log.warning("Отклонено %s[%s]@%s: %s", heartbeat, message.partition(), message.offset(), exc)
-                    else:
-                        event = decode_event(message.key(), message.value(), status=message.topic() == status)
-                        notification = store_event(session, event)
-            except InvalidEvent as exc:
+                        else:
+                            event = decode_event(message.key(), message.value(), status=message.topic() == status)
+                            notification = store_event(session, event)
+                except InvalidEvent as exc:
+                    with sessions.begin() as session:
+                        record_rejection(session, message.topic(), message.partition(), message.offset(), str(exc))
+                    log.warning("Отклонено %s[%s]@%s: %s", message.topic(), message.partition(), message.offset(), exc)
+                # Сначала событие и его журнал фиксируются в PostgreSQL.
+                if notification is not None:
+                    try:
+                        cache.publish(ALERT_CHANNEL, json.dumps(notification))
+                    except RedisError:
+                        log.warning("Не удалось отправить уведомление панели через Redis", exc_info=True)
+                for partition in consumer.commit(message=message, asynchronous=False):
+                    if partition.error:
+                        raise KafkaException(partition.error)
+
+            # Независимая от Flask задача: меняет статусы заявок даже когда
+            # браузеры закрыты. Пропущенные сроки обрабатываются после рестарта.
+            if monotonic() >= next_request_check:
                 with sessions.begin() as session:
-                    record_rejection(session, message.topic(), message.partition(), message.offset(), str(exc))
-                log.warning("Отклонено %s[%s]@%s: %s", message.topic(), message.partition(), message.offset(), exc)
-            # Обе ветви дошли сюда только после успешного COMMIT в PostgreSQL.
-            if notification is not None:
-                try:
-                    cache.publish(ALERT_CHANNEL, json.dumps(notification))
-                except RedisError:
-                    # Клиент также сверяет снимок по таймеру и после переподключения.
-                    log.warning("Не удалось отправить уведомление панели через Redis", exc_info=True)
-            for partition in consumer.commit(message=message, asynchronous=False):
-                if partition.error:
-                    raise KafkaException(partition.error)
+                    changed_stations = advance_due_requests(session)
+                for station_id in changed_stations:
+                    try:
+                        cache.publish(ALERT_CHANNEL, json.dumps({
+                            "type": "update", "substation_id": station_id,
+                        }))
+                    except RedisError:
+                        log.warning("Не удалось оповестить панель о смене статуса заявки", exc_info=True)
+                next_request_check = monotonic() + 1
     finally:
         consumer.close()
         cache.close()

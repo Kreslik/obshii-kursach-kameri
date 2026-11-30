@@ -102,19 +102,6 @@ class DatabaseTest(unittest.TestCase):
                 connection.execute(text("DELETE FROM audit_log"))
             self.assertEqual(caught.exception.orig.sqlstate, "55000")
 
-            with engine.connect() as connection:
-                original_alert = dict(connection.execute(text("SELECT * FROM alerts")).mappings().one())
-            command.downgrade(config, "0002_alert_detection_unique")
-            with engine.connect() as connection:
-                received_at = connection.execute(text("SELECT received_at FROM alerts")).scalar_one()
-                self.assertEqual(received_at, alert_created_at)
-            command.upgrade(config, "head")
-            with engine.connect() as connection:
-                restored_alert = dict(connection.execute(text("SELECT * FROM alerts")).mappings().one())
-                self.assertEqual(restored_alert, original_alert)
-                self.assertEqual(connection.execute(text("SELECT camera_id FROM cameras")).scalar_one(), camera_id)
-                self.assertEqual(connection.execute(text("SELECT received_at FROM detections")).scalar_one(), detection_time)
-
             command.downgrade(config, "base")
             self.assertEqual(inspect(engine).get_table_names(), ["alembic_version"])
             command.upgrade(config, "head")

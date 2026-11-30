@@ -2,6 +2,7 @@ import { request } from "../api/http.js";
 import { alertFeed } from "../components/alertFeed.js";
 import { cameraGrid } from "../components/cameraGrid.js";
 import { detectionTable } from "../components/detectionTable.js";
+import { openEquipmentForm, openNodeForm } from "../components/equipmentForm.js";
 import { element, timestamp } from "../components/monitoring.js";
 
 function button(label, action) {
@@ -18,7 +19,7 @@ function panel(id, title) {
   section.setAttribute("aria-labelledby", heading.id);
   const body = element("div", "panel-body");
   section.append(heading, body);
-  return { section, body };
+  return { section, body, heading };
 }
 
 function pager(title, onChange) {
@@ -60,7 +61,7 @@ function updateAlerts(container, items) {
   restoreFocus?.focus({ preventScroll: true });
 }
 
-function dashboard() {
+function dashboard(operator) {
   const view = element("div", "dispatcher");
   const toolbar = element("div", "monitor-toolbar");
   const filter = element("search", "station-filter");
@@ -85,6 +86,17 @@ function dashboard() {
 
   const alerts = panel("alerts", "Лента тревог");
   const equipment = panel("equipment", "Оборудование");
+  const canEdit = operator?.role === "admin";
+  const lifetime = new AbortController();
+  const equipmentNotice = element("p", "equipment-notice");
+  equipmentNotice.setAttribute("role", "status");
+  if (canEdit) {
+    const header = element("div", "equipment-heading");
+    const create = button("+ Подстанция", () => editEquipment());
+    equipment.heading.replaceWith(header);
+    header.append(equipment.heading, create);
+    equipment.section.insertBefore(equipmentNotice, equipment.body);
+  }
   const detections = panel("detections", "Последние детекции");
   const top = element("div", "monitor-grid");
   top.append(alerts.section, equipment.section);
@@ -94,11 +106,83 @@ function dashboard() {
   let failedSelection;
   let loadingSelection;
   let catalogKey;
+  let equipmentKey;
+  let stations = [];
+  const equipmentVisibility = {
+    collapsedStations: new Set(),
+    collapsedNodes: new Set(),
+    stationChanges: new Map(),
+    nodeChanges: new Map(),
+    previousStatuses: new Map(),
+  };
   let currentLoad;
   const queuedUpdates = new Map();
   let stopStream;
   let disposed = false;
   let alertIds = new Set();
+
+  function showEquipment(stationId) {
+    const key = JSON.stringify(stations.map(({id, name}) => [id, name]));
+    if (catalogKey !== key) {
+      select.replaceChildren(new Option("Все подстанции", ""),
+        ...stations.map(station => new Option(station.name, station.id)));
+      catalogKey = key;
+    }
+    select.value = stationId;
+    const visible = stations.filter(station => !stationId || String(station.id) === stationId);
+    const nextKey = JSON.stringify(visible);
+    if (nextKey === equipmentKey) return;
+    equipmentKey = nextKey;
+    const focusedResource = document.activeElement?.dataset.resource;
+    equipment.body.replaceChildren(cameraGrid(visible, canEdit ? editEquipment : undefined,
+      canEdit ? station => editEquipment({ createNode: true, station }) : undefined, canEdit,
+      equipmentVisibility));
+    if (focusedResource) {
+      equipment.body.querySelector('[data-resource="' + CSS.escape(focusedResource) + '"]')?.focus({ preventScroll: true });
+    }
+  }
+
+  function editEquipment(target) {
+    if (target?.createNode) {
+      openNodeForm(view, target.station, lifetime.signal, result => {
+        const station = stations.find(item => String(item.id) === String(result.substation_id));
+        if (station && !station.nodes.some(node => String(node.id) === String(result.node_id))) {
+          station.nodes.push({ id: result.node_id, name: result.name, status: "offline", last_heartbeat_at: null });
+        }
+        showEquipment(displayed.station);
+        equipmentNotice.textContent = "Узел создан. Sender " + result.substation_id + ", node_id " + result.node_id + ".";
+      });
+      return;
+    }
+    openEquipmentForm(view, target, lifetime.signal, result => {
+      if (target) {
+        const station = stations.find(item => item.id === target.stationId);
+        const device = target.cameraId != null
+          ? station?.cameras.find(camera => camera.camera_id === target.cameraId)
+          : station?.nodes.find(node => node.id === target.nodeId);
+        if (device) device.name = result.name;
+        equipmentNotice.textContent = "Сохранено название «" + result.name + "».";
+        showEquipment(displayed.station);
+        load(loadingSelection ?? displayed, true);
+        return;
+      }
+      // The committed POST identifies the new station even if the next GET is delayed.
+      const id = String(result.id);
+      if (!stations.some(item => item.id === result.id)) stations.push({ ...result, nodes: [], cameras: [] });
+      displayed = { station: id, alerts: 1, detections: 1 };
+      showEquipment(id);
+      equipmentNotice.textContent = "Подстанция «" + result.name + "» создана. В настройках узла укажите Sender " + id + ".";
+      // The previous rows and timestamp describe a different filter.
+      hasSnapshot = false;
+      alertIds.clear();
+      fetchedAt.replaceChildren();
+      alerts.body.replaceChildren();
+      detections.body.replaceChildren();
+      alertPages.update({ page: 1, has_more: false });
+      detectionPages.update({ page: 1, has_more: false });
+      load(displayed);
+    });
+  }
 
   function changePage(resource, page) {
     load({ ...displayed, [resource]: page });
@@ -109,6 +193,7 @@ function dashboard() {
   detections.section.append(detectionPages.bar);
 
   select.addEventListener("change", () => {
+    equipmentNotice.textContent = "";
     const target = { station: select.value, alerts: 1, detections: 1 };
     select.value = displayed.station;
     load(target);
@@ -146,18 +231,11 @@ function dashboard() {
         json(listUrl("detections", selection.station, selection.detections)),
       ]);
       if (controller.signal.aborted) return;
-      const stations = catalog.items;
-      const key = JSON.stringify(stations.map(({id, name}) => [id, name]));
-      if (catalogKey !== key) {
-        select.replaceChildren(new Option("Все подстанции", ""),
-          ...stations.map(station => new Option(station.name, station.id)));
-        catalogKey = key;
-      }
-      select.value = selection.station;
+      stations = catalog.items;
+      recordCameraStatusChanges(stations);
+      showEquipment(selection.station);
       updateAlerts(alerts.body, alertPage.items);
       alertIds = new Set(alertPage.items.map(alert => String(alert.id)));
-      const visibleStations = stations.filter(station => !selection.station || String(station.id) === selection.station);
-      equipment.body.replaceChildren(cameraGrid(visibleStations));
       detections.body.replaceChildren(detectionTable(detectionPage.items));
       alertPages.update(alertPage);
       detectionPages.update(detectionPage);
@@ -185,6 +263,54 @@ function dashboard() {
         if (relevant.length && !disposed) reconcile(null, relevant.some(([, first]) => first));
       }
     }
+  }
+
+  function recordCameraStatusChanges(nextStations) {
+    const nextStatuses = new Map();
+    for (const station of nextStations) {
+      for (const camera of station.cameras) {
+        const cameraKey = station.id + ":" + camera.camera_id;
+        nextStatuses.set(cameraKey, { stationId: String(station.id), nodeId: camera.node_id, status: camera.status });
+        const previous = equipmentVisibility.previousStatuses.get(cameraKey);
+        if (!previous || previous.status === camera.status) continue;
+        const change = camera.status === "offline" ? "offline" : "online";
+        const stationKey = String(station.id);
+        const nodeKey = stationKey + ":" + camera.node_id;
+        if (equipmentVisibility.collapsedStations.has(stationKey)) {
+          addStatusChange(equipmentVisibility.stationChanges, stationKey, change);
+        } else if (camera.node_id != null && equipmentVisibility.collapsedNodes.has(nodeKey)) {
+          addStatusChange(equipmentVisibility.nodeChanges, nodeKey, change);
+        }
+      }
+    }
+    equipmentVisibility.previousStatuses = nextStatuses;
+  }
+
+  function recordCameraStatusEvent(event) {
+    if (!Number.isInteger(event.camera_id) || !["online", "offline"].includes(event.status)) return;
+    const stationKey = String(event.substation_id);
+    const cameraKey = stationKey + ":" + event.camera_id;
+    const current = equipmentVisibility.previousStatuses.get(cameraKey);
+    const previousStatus = event.previous_status ?? current?.status;
+    const nodeId = event.node_id ?? current?.nodeId;
+    if (previousStatus && previousStatus !== event.status) {
+      const nodeKey = stationKey + ":" + nodeId;
+      const change = event.status === "offline" ? "offline" : "online";
+      if (equipmentVisibility.collapsedStations.has(stationKey)) {
+        addStatusChange(equipmentVisibility.stationChanges, stationKey, change);
+      } else if (nodeId != null && equipmentVisibility.collapsedNodes.has(nodeKey)) {
+        addStatusChange(equipmentVisibility.nodeChanges, nodeKey, change);
+      }
+    }
+    equipmentVisibility.previousStatuses.set(cameraKey, {
+      stationId: stationKey, nodeId, status: event.status,
+    });
+  }
+
+  function addStatusChange(collection, key, status) {
+    const counts = collection.get(key) ?? { offline: 0, online: 0 };
+    counts[status] += 1;
+    collection.set(key, counts);
   }
 
   // Finish the current snapshot before fetching another one during an event burst.
@@ -221,13 +347,15 @@ function dashboard() {
         onAlert(id, stationId) {
           if (!alertIds.has(String(id))) reconcile(stationId, true);
         },
-        onUpdate(stationId) {
+        onUpdate(stationId, event) {
+          if (event?.camera_id != null) recordCameraStatusEvent(event);
           reconcile(stationId);
         },
       });
     },
     dispose() {
       disposed = true;
+      lifetime.abort();
       currentLoad?.abort();
       stopStream?.();
     },
@@ -237,9 +365,9 @@ function dashboard() {
 let active;
 export const dispatcher = {
   title: "Панель диспетчера",
-  render() {
+  render(operator) {
     this.dispose();
-    active = dashboard();
+    active = dashboard(operator);
     return active.view;
   },
   attachStream(startStream) { active?.attachStream(startStream); },

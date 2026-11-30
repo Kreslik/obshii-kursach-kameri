@@ -21,6 +21,7 @@ class CameraEvent:
 @dataclass(frozen=True)
 class CameraStatus(CameraEvent):
     viable: bool
+    node_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -66,12 +67,13 @@ def json_object(value: bytes | None) -> dict:
     return data
 
 
-def decode_heartbeat(key: bytes | None, value: bytes | None) -> tuple[int, datetime]:
+def decode_heartbeat(key: bytes | None, value: bytes | None) -> tuple[int, datetime, int | None]:
     data = json_object(value)
     node_id = positive_int(data, "node_id")
     if key != str(node_id).encode("ascii"):
         raise InvalidEvent("Ключ Kafka не соответствует node_id")
-    return node_id, timestamp(data, "Time")
+    station = positive_int(data, "Sender") if "Sender" in data else None
+    return node_id, timestamp(data, "Time"), station
 
 
 def decode_event(key: bytes | None, value: bytes | None, *, status: bool) -> CameraStatus | CameraDetection:
@@ -88,7 +90,8 @@ def decode_event(key: bytes | None, value: bytes | None, *, status: bool) -> Cam
     if key != f"{station}:{camera}".encode("ascii"):
         raise InvalidEvent("Ключ Kafka не соответствует подстанции и камере")
     if status:
-        return CameraStatus(event_uuid, station, camera, timestamp(data, "Time"), boolean(data, "Viable"))
+        node_id = positive_int(data, "node_id") if "node_id" in data else None
+        return CameraStatus(event_uuid, station, camera, timestamp(data, "Time"), boolean(data, "Viable"), node_id)
 
     if "zone_id" not in data:
         raise InvalidEvent("Отсутствует zone_id")

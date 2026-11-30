@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, ForeignKeyConstraint, SmallInteger, UniqueConstraint, true
+from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, ForeignKeyConstraint, SmallInteger, UniqueConstraint, func, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -31,10 +31,10 @@ class EdgeNode(Base):
         UniqueConstraint("id", "substation_id", name="uq_edge_nodes_id_station"),
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, server_default=func.next_edge_node_id())
     substation_id: Mapped[int] = mapped_column(ForeignKey("substations.id"))
     name: Mapped[str]
-    api_key_hash: Mapped[str]
+    api_key_hash: Mapped[str | None]
     status: Mapped[str] = mapped_column(
         Enum("online", "offline", name="node_status"), server_default="offline"
     )
@@ -61,7 +61,7 @@ class Camera(Base):
     camera_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     node_id: Mapped[int | None] = mapped_column()
     name: Mapped[str]
-    rtsp_url: Mapped[str]
+    rtsp_url: Mapped[str | None]
     is_active: Mapped[bool] = mapped_column(server_default=true())
     status: Mapped[str] = mapped_column(
         Enum("online", "offline", name="camera_status"), server_default="offline"
