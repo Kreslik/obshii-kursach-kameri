@@ -1,4 +1,4 @@
-"""Публикация этапа проверки учёта оборудования на отдельном Compose-стенде."""
+"""Publish contract-compliant camera status and heartbeat test events."""
 
 import argparse
 import json
@@ -8,10 +8,25 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from confluent_kafka import Consumer, Producer, TopicPartition
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+
+from app.catalog.models import EdgeNode
+from app.db import get_database_url, load_models
 
 
-def publish_phase(phase, north, south, node_id, unknown_station):
-    """Возвращает координаты сообщений после подтверждения offset группой центра."""
+def registered_node(node_id):
+    load_models()
+    engine = create_engine(get_database_url())
+    try:
+        with Session(engine) as session:
+            return session.scalar(select(EdgeNode.id).where(EdgeNode.id == node_id)) is not None
+    finally:
+        engine.dispose()
+
+
+def publish_phase(phase, node_id, unknown_node):
+    """Publish the selected phase and return coordinates after consumer commit."""
     at = datetime.now(UTC)
     status_topic = os.environ["KAFKA_STATUS_TOPIC"]
     heartbeat_topic = os.environ["KAFKA_HEARTBEAT_TOPIC"]
@@ -25,37 +40,36 @@ def publish_phase(phase, north, south, node_id, unknown_station):
         else:
             deliveries.append(TopicPartition(message.topic(), message.partition(), message.offset()))
 
-    def status(station, viable, *, node=None, when=at, copies=1):
-        data = dict(id=str(uuid4()), Sender=station, Camera_id=1, Time=when.isoformat(), Viable=viable)
-        if node is not None:
-            data["node_id"] = node
+    def status(node, is_active, *, when=at, copies=1):
+        data = {
+            "event_id": str(uuid4()), "node_id": node, "camera_id": 1,
+            "time": when.isoformat(), "is_active": is_active,
+        }
         for _ in range(copies):
-            producer.produce(status_topic, key=f"{station}:1", value=json.dumps(data), on_delivery=delivered)
+            producer.produce(status_topic, key=f"{node}:1", value=json.dumps(data), on_delivery=delivered)
 
-    def heartbeat(station, node, when=at):
-        data = dict(Sender=station, node_id=node, Time=when.isoformat())
+    def heartbeat(node, when=at):
+        data = {"node_id": node, "time": when.isoformat()}
         producer.produce(heartbeat_topic, key=str(node), value=json.dumps(data), on_delivery=delivered)
 
     if phase == "discover":
-        status(north, True)
-        status(south, False, node=node_id + 1)
+        status(node_id, True)
     elif phase == "identify":
-        heartbeat(north, node_id)
-        heartbeat(south, node_id + 1)
+        heartbeat(node_id)
     elif phase == "link":
-        status(north, True, node=node_id)
+        status(node_id, True)
     elif phase == "offline":
-        status(north, False, node=node_id, copies=2)
-        status(north, True, when=at - timedelta(days=1))
-        heartbeat(north, node_id, when=at - timedelta(days=1))
+        status(node_id, False, copies=2)
+        status(node_id, True, when=at - timedelta(days=1))
+        heartbeat(node_id, when=at - timedelta(days=1))
     elif phase == "online":
-        status(north, True, node=node_id)
+        status(node_id, True)
     else:
-        status(unknown_station, True)
-        heartbeat(unknown_station, node_id + 2)
+        status(unknown_node, True)
+        heartbeat(unknown_node)
 
     if producer.flush(20) or errors:
-        raise RuntimeError(f"Ошибка доставки в Kafka: {errors}")
+        raise RuntimeError(f"Kafka delivery failed: {errors}")
     observer = Consumer({"bootstrap.servers": bootstrap, "group.id": os.environ["KAFKA_GROUP_ID"],
                          "enable.auto.commit": False})
     try:
@@ -72,7 +86,7 @@ def publish_phase(phase, north, south, node_id, unknown_station):
                     {"topic": item.topic, "partition": item.partition, "offset": item.offset} for item in deliveries
                 ]}
             time.sleep(.25)
-        raise RuntimeError(f"Consumer не подтвердил позиции {goals}")
+        raise RuntimeError(f"Consumer did not commit target offsets {goals}")
     finally:
         observer.close()
 
@@ -80,11 +94,12 @@ def publish_phase(phase, north, south, node_id, unknown_station):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("discover", "identify", "link", "offline", "online", "invalid"))
-    parser.add_argument("north", type=int, help="Sender первой новой подстанции")
-    parser.add_argument("south", type=int, help="Sender второй новой подстанции")
-    parser.add_argument("node_id", type=int, help="Первый из трёх свободных node_id")
-    parser.add_argument("--unknown-station", type=int, default=2147483647, help="Несуществующий Sender для invalid")
+    parser.add_argument("node_id", type=int, help="Registered node ID")
+    parser.add_argument("--unknown-node", type=int, default=2147483647,
+                        help="Unregistered node ID used by the invalid phase")
     args = parser.parse_args()
-    if args.north == args.south or args.unknown_station in (args.north, args.south):
-        parser.error("Нужны две разные зарегистрированные подстанции и один неизвестный Sender")
+    if args.phase != "invalid" and not registered_node(args.node_id):
+        parser.error("The node must be created in the central catalog before publishing events")
+    if args.phase == "invalid" and registered_node(args.unknown_node):
+        parser.error("--unknown-node must not exist in the central catalog")
     print(json.dumps(publish_phase(**vars(args))))

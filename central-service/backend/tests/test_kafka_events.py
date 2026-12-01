@@ -10,7 +10,6 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from datetime import datetime, timedelta
-from dataclasses import asdict
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -20,13 +19,11 @@ from confluent_kafka import Consumer, ConsumerGroupTopicPartitions, Producer, To
 from confluent_kafka.admin import AdminClient
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
-from werkzeug.exceptions import Unauthorized
 
 from app.alerts.models import Alert
-from app.auth.node_keys import authenticate_node
 from app.audit.models import AuditLog
 from app.access_requests.models import AccessRequest
-from app.catalog.models import Camera, EdgeNode, RequestType, RoiZone, Substation
+from app.catalog.models import Camera, CameraLog, EdgeNode, RequestType, Substation
 from app.users.models import User
 from app.node_events.schemas import decode_event
 from app.monitoring.heartbeat import record_heartbeat
@@ -42,14 +39,12 @@ class KafkaEventsTest(unittest.TestCase):
         self.engine = self.enterContext(isolated_schema())
         command.upgrade(Config("alembic.ini"), "head")
         with Session(self.engine) as session, session.begin():
-            for station, zone in [(10, 101), (20, 102)]:
+            for station, node_id in [(10, 110), (20, 120)]:
                 session.add(Substation(id=station, code=str(station), name=str(station)))
                 session.flush()
-                session.add(EdgeNode(id=station+100, substation_id=station, name="узел", api_key_hash="test"))
+                session.add(EdgeNode(id=node_id, substation_id=station, name="узел", api_key_hash="test"))
                 session.flush()
-                session.add(Camera(substation_id=station, camera_id=1, node_id=station+100, name="камера", rtsp_url="rtsp://example"))
-                session.flush()
-                session.add(RoiZone(id=zone, substation_id=station, camera_id=1, name="зона", polygon=[]))
+                session.add(Camera(node_id=node_id, camera_id=1, name="камера", rtsp_url="rtsp://example"))
 
         self.group = "test-" + uuid4().hex
         self.status = self.group + ".status"
@@ -108,28 +103,47 @@ class KafkaEventsTest(unittest.TestCase):
 
     def detection(self):
         return {
-            "id": str(uuid4()), "camera_id": 1, "zone_id": 101, "detected_time": "2026-11-25T12:00:00+03:00",
-            "person_count": 2, "confidence": 0.97, "is_alert": True, "file": r"D:\frames\камера 1.jpg", "Sender": 10,
+            "event_id": str(uuid4()), "node_id": 110, "camera_id": 1,
+            "detected_time": "2026-11-25T12:00:00+03:00", "people_count": 2,
+            "confidence": 0.97, "is_alert": True, "file": r"frames\камера 1.jpg",
         }
 
     def test_events_and_replay(self):
         self.start_consumer()
-        online = {"id": str(uuid4()), "Camera_id": 1, "Time": "2026-11-25T10:02:00Z", "Viable": True, "Sender": 10}
-        late = online | {"id": str(uuid4()), "Time": "2026-11-25T10:01:00Z", "Viable": False}
-        offline = online | {"id": str(uuid4()), "Viable": False, "Sender": 20}
+        online = {"event_id": str(uuid4()), "node_id": 110, "camera_id": 1,
+                  "time": "2026-11-25T10:02:00Z", "is_active": True}
+        late = online | {"event_id": str(uuid4()), "time": "2026-11-25T10:01:00Z", "is_active": False}
+        offline = online | {"event_id": str(uuid4()), "node_id": 120, "is_active": False}
         for body in (online, late, late, offline):
-            self.publish(self.status, f"{body['Sender']}:1", body)
+            self.publish(self.status, f"{body['node_id']}:1", body)
+        # UUID status conflicts are persisted in the rejection log and cannot
+        # overwrite the accepted event or create a second camera_log row.
+        self.publish(self.status, "110:1", online | {"is_active": False})
 
         first = self.detection()
-        second = first | {"id": str(uuid4()), "Sender": 20, "zone_id": 102, "is_alert": False}
-        self.publish(self.detections, "10:1", first)
-        self.publish(self.detections, "10:1", first)
-        self.publish(self.detections, "20:1", second)
-        self.publish(self.detections, "20:1", second | {"id": str(uuid4()), "zone_id": 101})
-        self.publish(self.status, "20:1", online)
-        self.publish(self.detections, "10:1", first | {"file": "other.jpg"})
-        self.publish(self.detections, "10:1", first | {"is_alert": False})
+        second = first | {"event_id": str(uuid4()), "node_id": 120, "is_alert": False}
+        self.publish(self.detections, "110:1", first)
+        self.publish(self.detections, "110:1", first)
+        self.publish(self.detections, "120:1", second)
+        self.publish(self.detections, "110:1", second)
+        self.publish(self.status, "120:1", online)
+        self.publish(self.detections, "110:1", first | {"file": "other.jpg"})
+        self.publish(self.detections, "110:1", first | {"is_alert": False})
         self.await_commits()
+
+        with Session(self.engine) as session:
+            camera = session.get(Camera, (110, 1))
+            self.assertEqual((camera.is_active, camera.status_at),
+                             (True, datetime.fromisoformat(online["time"])))
+            camera = session.get(Camera, (120, 1))
+            self.assertEqual((camera.is_active, camera.status_at),
+                             (False, datetime.fromisoformat(offline["time"])))
+        # A more recent state inserted between deliveries must survive an exact replay.
+        later = datetime.fromisoformat("2026-11-25T10:03:00Z")
+        with Session(self.engine) as session, session.begin():
+            camera = session.get(Camera, (110, 1))
+            camera.is_active = False
+            camera.status_at = later
 
         # Имитируем повторное чтение тех же offset после уже совершённой записи в PostgreSQL.
         self.stop_consumer()
@@ -138,24 +152,54 @@ class KafkaEventsTest(unittest.TestCase):
         self.start_consumer()
         self.await_commits()
         with Session(self.engine) as session:
-            for event, expected in [(online, "online"), (offline, "offline")]:
-                cam = session.get(Camera, (event["Sender"], 1))
-                self.assertEqual((cam.status, cam.status_at), (expected, datetime.fromisoformat(event["Time"])))
+            cam = session.get(Camera, (110, 1))
+            self.assertEqual((cam.is_active, cam.status_at), (False, later))
+            cam = session.get(Camera, (120, 1))
+            self.assertEqual((cam.is_active, cam.status_at),
+                             (False, datetime.fromisoformat(offline["time"])))
             audit = session.scalars(select(AuditLog).where(AuditLog.action == "camera.status")).all()
-            self.assertEqual({r.event_uuid for r in audit}, {UUID(e["id"]) for e in [online, late, offline]})
+            self.assertEqual({r.id for r in audit}, {UUID(e["event_id"]) for e in [online, late, offline]})
             counts = dict(session.execute(select(AuditLog.action, func.count()).group_by(AuditLog.action)).all())
-            self.assertEqual(counts, {"camera.status": 3, "camera.detection": 2, "kafka.rejected": 4})
-            rows = session.scalars(select(Detection).order_by(Detection.substation_id)).all()
+            self.assertEqual(counts, {"camera.status": 3, "camera.detection": 2, "kafka.rejected": 5})
+            status_logs = {row.id: row for row in session.scalars(select(CameraLog)).all()}
+            self.assertEqual(set(status_logs), {UUID(event["event_id"]) for event in (online, late, offline)})
+            self.assertEqual(status_logs[UUID(online["event_id"])].is_active, True)
+            self.assertEqual(
+                (status_logs[UUID(online["event_id"])].node_id,
+                 status_logs[UUID(online["event_id"])].camera_id),
+                (110, 1),
+            )
+            # A stale status is preserved in history while the current camera
+            # state remains at the newer value.
+            self.assertEqual(status_logs[UUID(late["event_id"])].is_active, False)
+            self.assertEqual(
+                (status_logs[UUID(late["event_id"])].node_id,
+                 status_logs[UUID(late["event_id"])].camera_id),
+                (110, 1),
+            )
+            self.assertEqual(status_logs[UUID(offline["event_id"])].is_active, False)
+            self.assertEqual(
+                (status_logs[UUID(offline["event_id"])].node_id,
+                 status_logs[UUID(offline["event_id"])].camera_id),
+                (120, 1),
+            )
+            conflicts = session.scalars(
+                select(AuditLog).where(AuditLog.action == "kafka.rejected")
+            ).all()
+            self.assertTrue(any(
+                row.details.get("kind") == "uuid_conflict"
+                and row.details.get("event_id") == online["event_id"]
+                for row in conflicts
+            ))
+            rows = session.scalars(select(Detection).order_by(Detection.node_id)).all()
             self.assertEqual(len(rows), 2)
             for row, body in zip(rows, [first, second], strict=True):
-                self.assertEqual((row.substation_id, row.camera_id, row.roi_id), (body["Sender"], 1, body["zone_id"]))
-                self.assertEqual((row.event_uuid, row.detected_at), (UUID(body["id"]), datetime.fromisoformat(body["detected_time"])))
+                self.assertEqual((row.node_id, row.camera_id), (body["node_id"], 1))
+                self.assertEqual((row.id, row.detected_at), (UUID(body["event_id"]), datetime.fromisoformat(body["detected_time"])))
                 self.assertEqual((row.file, row.person_count), (body["file"], 2))
                 self.assertAlmostEqual(row.confidence, body["confidence"])
             alert = session.scalars(select(Alert)).one()
-            self.assertEqual((alert.detection_id, alert.substation_id, alert.node_id, alert.status),
-                             (rows[0].id, 10, 110, "new"))
-            self.assertIsNotNone(alert.created_at)
+            self.assertEqual((alert.detection_id, alert.status), (rows[0].id, "new"))
             for details in session.scalars(select(AuditLog.details)):
                 self.assertNotIn("is_alert", details)
 
@@ -169,7 +213,8 @@ class KafkaEventsTest(unittest.TestCase):
                 CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON alerts
                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_test_commit()
             """))
-        self.publish(self.detections, "10:1", self.detection() | {"zone_id": None})
+        event = self.detection()
+        self.publish(self.detections, "110:1", event)
         self.start_consumer()
         self.assertNotEqual(self.worker.wait(timeout=45), 0)
         self.output.seek(0)
@@ -184,7 +229,7 @@ class KafkaEventsTest(unittest.TestCase):
         self.start_consumer()
         self.await_commits()
         with Session(self.engine) as session:
-            self.assertIsNone(session.scalars(select(Detection)).one().roi_id)
+            self.assertEqual(session.scalars(select(Detection)).one().id, UUID(event["event_id"]))
             self.assertEqual(session.scalar(select(func.count()).select_from(AuditLog)), 1)
 
     def test_decisions_at_detection_time_and_retries_after_request_changes(self):
@@ -208,36 +253,36 @@ class KafkaEventsTest(unittest.TestCase):
                 request(4, at-hour, at+hour, status="rejected"),
                 request(5, at+hour, at+2*hour),
             ])
-        self.publish(self.detections, "10:1", first)
+        self.publish(self.detections, "110:1", first)
         self.await_commits()
 
         with Session(self.engine) as session, session.begin():
             self.assertIsNone(session.scalars(select(Detection)).one().matched_request_id)
             self.assertEqual(session.scalar(select(func.count()).select_from(Alert)), 1)
             session.add_all([request(6, at-hour, at+hour), request(8, at, at+hour), request(7, at, at+hour)])
-        self.publish(self.detections, "10:1", first)
-        matched = first | {"id": str(uuid4())}
-        plain = first | {"id": str(uuid4()), "is_alert": False}
-        self.publish(self.detections, "10:1", matched)
-        self.publish(self.detections, "10:1", plain)
-        end = first | {"id": str(uuid4()), "detected_time": (at+hour).isoformat()}
+        self.publish(self.detections, "110:1", first)
+        matched = first | {"event_id": str(uuid4())}
+        plain = first | {"event_id": str(uuid4()), "is_alert": False}
+        self.publish(self.detections, "110:1", matched)
+        self.publish(self.detections, "110:1", plain)
+        end = first | {"event_id": str(uuid4()), "detected_time": (at+hour).isoformat()}
         # Заявка №5 начинается в конце проверяемого интервала. Удалим её,
         # чтобы проверить включительность valid_to у №7. Статус closed сам
         # по себе не исключает заявку из обработки поздней детекции.
         with Session(self.engine) as session, session.begin():
             session.get(AccessRequest, 5).deleted_at = at
-        self.publish(self.detections, "10:1", end)
+        self.publish(self.detections, "110:1", end)
         self.await_commits()
         with Session(self.engine) as session, session.begin():
             for number in (6, 7, 8):
                 session.get(AccessRequest, number).status = "closed"
-        self.publish(self.detections, "10:1", matched)
+        self.publish(self.detections, "110:1", matched)
         self.await_commits()
         with Session(self.engine) as session:
-            results = dict(session.execute(select(Detection.event_uuid, Detection.matched_request_id)).all())
-            self.assertEqual(results, {UUID(first["id"]): None, UUID(plain["id"]): None,
-                                       UUID(matched["id"]): 7, UUID(end["id"]): 7})
-            self.assertEqual(session.scalars(select(Alert)).one().detection.event_uuid, UUID(first["id"]))
+            results = dict(session.execute(select(Detection.id, Detection.matched_request_id)).all())
+            self.assertEqual(results, {UUID(first["event_id"]): None, UUID(plain["event_id"]): None,
+                                       UUID(matched["event_id"]): 7, UUID(end["event_id"]): 7})
+            self.assertEqual(session.scalars(select(Alert)).one().detection.id, UUID(first["event_id"]))
 
     def test_expired_closed_request_matches_late_detection(self):
         self.start_consumer()
@@ -252,15 +297,15 @@ class KafkaEventsTest(unittest.TestCase):
                 responsible="бригада", people_count=1, valid_from=start, valid_to=end,
             ))
             session.add(AuditLog(
-                event_uuid=uuid4(), action="access_request.auto_closed",
+                id=uuid4(), action="access_request.auto_closed",
                 entity_type="access_request", entity_id=1,
                 details={"previous_status": "active", "new_status": "closed"},
             ))
 
         first = self.detection() | {"detected_time": "2026-01-01T11:59:00+03:00"}
         second = self.detection() | {"detected_time": "2026-01-01T12:01:00+03:00"}
-        self.publish(self.detections, "10:1", first)
-        self.publish(self.detections, "10:1", second)
+        self.publish(self.detections, "110:1", first)
+        self.publish(self.detections, "110:1", second)
         self.await_commits()
         with Session(self.engine) as session:
             rows = session.scalars(select(Detection).order_by(Detection.detected_at)).all()
@@ -271,115 +316,84 @@ class KafkaEventsTest(unittest.TestCase):
             self.assertEqual(alert.detection_id, rows[1].id)
             self.assertEqual(alert.status, "new")
 
-    def test_historical_audit_and_unassigned_camera(self):
+    def test_detection_event_id_is_the_primary_key(self):
         body = self.detection()
-        parsed = decode_event(b"10:1", json.dumps(body).encode(), status=False)
-        legacy = asdict(parsed)
-        del legacy["event_uuid"]
-        legacy["occurred_at"] = parsed.occurred_at.isoformat()
-        with Session(self.engine) as session, session.begin():
-            session.add(AuditLog(event_uuid=parsed.event_uuid, action="camera.detection", details=legacy))
-            session.add(Detection(event_uuid=parsed.event_uuid, substation_id=10, camera_id=1,
-                                  detected_at=parsed.occurred_at, person_count=2, confidence=0.97, file=body["file"],
-                                  roi_id=101))
-            session.get(Camera, (10, 1)).node_id = None
-        self.start_consumer()
-        self.publish(self.detections, "10:1", body)
-        self.publish(self.detections, "10:1", body | {"id": str(uuid4())})
-        self.await_commits()
-        with Session(self.engine) as session:
-            self.assertEqual(session.scalars(select(Detection)).one().event_uuid, parsed.event_uuid)
-            self.assertEqual(session.scalar(select(func.count()).select_from(Alert)), 0)
-            rejected = session.scalars(select(AuditLog).where(AuditLog.action == "kafka.rejected")).one()
-            self.assertIn("не назначена узлу", rejected.details["reason"])
+        parsed = decode_event(b"110:1", json.dumps(body).encode(), status=False)
+        self.assertEqual(parsed.event_id, UUID(body["event_id"]))
+        self.assertEqual((parsed.node_id, parsed.camera_id), (110, 1))
 
     def test_heartbeat(self):
         with Session(self.engine) as session, session.begin():
             session.add(EdgeNode(id=7, substation_id=10, name="второй", api_key_hash="test"))
         self.start_consumer()
-        # Предлагаемый формат heartbeat: ключ "7", JSON содержит только node_id и Time.
-        sent = {"node_id": 7, "Time": "2026-11-25T12:00:00+03:00"}
+        sent_at = datetime.now().astimezone()
+        sent = {"node_id": 7, "time": sent_at.isoformat()}
         self.publish(self.heartbeat, "7", sent)
         self.publish(self.heartbeat, "110", sent | {"node_id": 110})
         self.await_commits()
         with Session(self.engine) as session, session.begin():
             for node_id in (7, 110):
                 node = session.get(EdgeNode, node_id)
-                self.assertEqual((node.status, node.last_heartbeat_at), ("online", datetime.fromisoformat(sent["Time"])))
+                self.assertEqual((node.status, node.last_heartbeat_at), ("online", datetime.fromisoformat(sent["time"])))
             session.get(EdgeNode, 7).status = "offline"
-        for item in [sent, sent | {"Time":"2026-11-25T11:59:59+03:00"}]:
+        for item in [sent, sent | {"time":"2026-11-25T11:59:59+03:00"}]:
             self.publish(self.heartbeat, "7", item)
         for key, item in [("7", sent | {"node_id":110}), ("77", sent | {"node_id":77}),
-                          ("7", sent | {"node_id":"7"}), ("7", sent | {"Time":"2026-11-25T13:00:00"})]:
+                          ("7", sent | {"node_id":"7"}), ("7", sent | {"time":"2026-11-25T13:00:00"})]:
             self.publish(self.heartbeat, key, item)
         self.await_commits()
         with Session(self.engine) as session:
             node = session.get(EdgeNode, 7)
-            self.assertEqual((node.status, node.last_heartbeat_at), ("offline", datetime.fromisoformat(sent["Time"])))
-        newer = "2026-11-25T12:01:00+03:00"
-        self.publish(self.heartbeat, "7", sent | {"Time":newer})
+            self.assertEqual((node.status, node.last_heartbeat_at), ("offline", datetime.fromisoformat(sent["time"])))
+        newer = (sent_at + timedelta(minutes=1)).isoformat()
+        self.publish(self.heartbeat, "7", sent | {"time":newer})
         self.await_commits()
         self.stop_consumer()
         self.output.seek(0)
         reasons = self.output.read()
-        for reason in ("Неизвестный node_id", "Ключ Kafka не соответствует node_id", "целое число", "ISO 8601"):
+        for reason in ("Неизвестный node_id", "Kafka key must equal node_id", "expected an integer", "ISO 8601"):
             self.assertIn(reason, reasons)
         with Session(self.engine) as session:
             node = session.get(EdgeNode, 7)
             self.assertEqual((node.status, node.last_heartbeat_at), ("online", datetime.fromisoformat(newer)))
-            self.assertEqual(session.get(EdgeNode, 110).last_heartbeat_at, datetime.fromisoformat(sent["Time"]))
-            self.assertIsNone(session.get(Camera, (10, 1)).status_at)
+            self.assertEqual(session.get(EdgeNode, 110).last_heartbeat_at, datetime.fromisoformat(sent["time"]))
+            self.assertIsNone(session.get(Camera, (110, 1)).status_at)
             for model in (Alert, Detection):
                 self.assertEqual(session.scalar(select(func.count()).select_from(model)), 0)
             self.assertEqual(session.scalar(select(func.count()).select_from(AuditLog)
                                             .where(AuditLog.action == "kafka.rejected")), 4)
+            # Accepted heartbeat updates change only the current node status;
+            # they do not create an audit history of online/offline transitions.
+            self.assertEqual(session.scalar(select(func.count()).select_from(AuditLog)), 4)
 
-    def test_register_equipment_and_preserve_assignment(self):
-        with Session(self.engine) as s, s.begin():
-            s.get(EdgeNode, 110).name = "Узел 77"
+    def test_status_registers_camera_per_exact_node_camera_pair(self):
+        with Session(self.engine) as session, session.begin():
+            session.add(Camera(node_id=120, camera_id=2, name="Other node camera"))
+
         self.start_consumer()
         now = "2026-11-25T13:00:00Z"
-        body = {"id": str(uuid4()), "Sender": 10, "Camera_id": 2, "Time": now, "Viable": True, "node_id": 77}
-        self.publish(self.status, "10:2", body)
-        self.publish(self.status, "10:2", body)
+        body = {"event_id": str(uuid4()), "node_id": 110, "camera_id": 2,
+                "time": now, "is_active": True}
+        # A first status registers node 110:2 without reusing node 120:2.
+        self.publish(self.status, "110:2", body)
+        other_camera = {"event_id": str(uuid4()), "node_id": 120, "camera_id": 2,
+                        "time": now, "is_active": False}
+        self.publish(self.status, "120:2", other_camera)
+        unknown_node = body | {"event_id": str(uuid4()), "node_id": 999}
+        self.publish(self.status, "999:2", unknown_node)
+        wrong_key = other_camera | {"event_id": str(uuid4())}
+        self.publish(self.status, "110:2", wrong_key)
         self.await_commits()
-        with Session(self.engine) as s, s.begin():
-            node = s.get(EdgeNode, 77)
-            self.assertEqual((node.name, node.status, node.last_heartbeat_at, node.api_key_hash),
-                             ("Узел 77 (2)", "offline", None, None))
-            with self.assertRaises(Unauthorized):
-                authenticate_node(s, "77", "unused")
-            cam = s.get(Camera, (10, 2))
-            self.assertEqual((cam.name, cam.node_id, cam.status, cam.rtsp_url), ("Камера 2", 77, "online", None))
-            node.name = "Узел с ручным именем"
-            cam.name = "Ворота"
-        self.publish(self.heartbeat, "77", {"node_id": 77, "Sender": 10, "Time": now})
-        self.publish(self.heartbeat, "88", {"node_id": 88, "Sender": 10, "Time": now})
-        self.publish(self.heartbeat, "77", {"node_id": 77, "Sender": 20, "Time": now})
-        self.publish(self.heartbeat, "89", {"node_id": 89, "Sender": 99, "Time": now})
-        unbound = {k: v for k, v in body.items() if k != "node_id"}
-        self.publish(self.status, "10:2", unbound | {"id": str(uuid4()), "Viable": False, "Time": "2026-11-25T12:00:00Z"})
-        self.publish(self.status, "20:2", unbound | {"id": str(uuid4()), "Sender": 20})
-        self.publish(self.status, "20:3", body | {"id": str(uuid4()), "Sender": 20, "Camera_id": 3})
-        self.publish(self.status, "10:2", body | {"id": str(uuid4()), "node_id": 999})
-        self.publish(self.status, "99:2", unbound | {"id": str(uuid4()), "Sender": 99})
-        self.publish(self.status, "10:2", body | {"node_id": 110})  # конфликт содержимого при том же UUID
-        self.await_commits()
-        with Session(self.engine) as s:
-            cam = s.get(Camera, (10, 2))
-            self.assertEqual((cam.node_id, cam.name, cam.status, cam.status_at),
-                             (77, "Ворота", "online", datetime.fromisoformat(now)))
-            self.assertIsNone(s.get(Camera, (20, 2)).node_id)
-            self.assertIsNone(s.get(Camera, (20, 3)))
-            self.assertIsNone(s.get(EdgeNode, 89))
-            self.assertIsNone(s.get(EdgeNode, 999))
-            node = s.get(EdgeNode, 77)
-            self.assertEqual((node.substation_id, node.name, node.status), (10, "Узел с ручным именем", "online"))
-            self.assertEqual((s.get(EdgeNode, 88).name, s.get(EdgeNode, 88).last_heartbeat_at),
-                             ("Узел 88", datetime.fromisoformat(now)))
-            counts = dict(s.execute(select(AuditLog.action, func.count()).group_by(AuditLog.action)).all())
-            self.assertEqual(counts, {"camera.status": 3, "kafka.rejected": 6})
 
+        with Session(self.engine) as session:
+            registered = session.get(Camera, (110, 2))
+            self.assertEqual((registered.name, registered.is_active, registered.status_at),
+                             ("Камера 2", True, datetime.fromisoformat(now)))
+            other = session.get(Camera, (120, 2))
+            self.assertEqual((other.is_active, other.status_at), (False, datetime.fromisoformat(now)))
+            self.assertIsNone(session.get(EdgeNode, 999))
+            counts = dict(session.execute(select(AuditLog.action, func.count()).group_by(AuditLog.action)).all())
+            self.assertEqual(counts, {"camera.status": 2, "kafka.rejected": 2})
     def test_concurrent_heartbeats_keep_max_time(self):
         barrier = Barrier(2)
         def write(instant):

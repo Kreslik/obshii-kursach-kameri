@@ -4,6 +4,7 @@ import logging
 import json
 import os
 import signal
+from datetime import UTC, datetime
 from time import monotonic
 from threading import Event
 
@@ -17,6 +18,7 @@ from redis.exceptions import RedisError
 from ..db import get_database_url, load_models
 from ..access_requests.service import advance_due_requests
 from ..monitoring.heartbeat import record_heartbeat
+from ..monitoring.watchdog import mark_stale_nodes_offline
 from ..realtime import ALERT_CHANNEL
 from .events import record_rejection, store_event
 from .schemas import InvalidEvent, decode_event, decode_heartbeat
@@ -75,10 +77,15 @@ def run(stopping: Event) -> None:
                                 notification = {"type": "update", "substation_id": station}
                         else:
                             event = decode_event(message.key(), message.value(), status=message.topic() == status)
-                            notification = store_event(session, event)
+                            notification = store_event(session, event, message.key())
                 except InvalidEvent as exc:
                     with sessions.begin() as session:
-                        record_rejection(session, message.topic(), message.partition(), message.offset(), str(exc))
+                        record_rejection(
+                            session, message.topic(), message.partition(), message.offset(), str(exc),
+                            event_id=exc.event_id, event=exc.event, kafka_key=exc.kafka_key,
+                            expected_key=exc.expected_key, uuid_conflict=exc.uuid_conflict,
+                            status_message=message.topic() == status,
+                        )
                     log.warning("Отклонено %s[%s]@%s: %s", message.topic(), message.partition(), message.offset(), exc)
                 # Сначала событие и его журнал фиксируются в PostgreSQL.
                 if notification is not None:
@@ -95,7 +102,8 @@ def run(stopping: Event) -> None:
             if monotonic() >= next_request_check:
                 with sessions.begin() as session:
                     changed_stations = advance_due_requests(session)
-                for station_id in changed_stations:
+                    offline_stations = mark_stale_nodes_offline(session, now=datetime.now(UTC))
+                for station_id in set(changed_stations) | offline_stations:
                     try:
                         cache.publish(ALERT_CHANNEL, json.dumps({
                             "type": "update", "substation_id": station_id,

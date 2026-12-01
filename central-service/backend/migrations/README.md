@@ -1,24 +1,20 @@
-# Схема PostgreSQL центрального сервиса
+# PostgreSQL schema migrations
 
-Действующие таблицы, ключи и связи описаны в [схеме центральной БД](../../../БД%20центра.md) и ORM-моделях `backend/app/`.
+The ORM models live in `backend/app/`. The desired table structure is documented by the project ER diagram in [`НОВАЯ БД.md`](../../../НОВАЯ%20БД.md); Kafka wire fields are defined once in [`kafka-contract.md`](../../docs/kafka-contract.md).
 
-## Базовая ревизия `0007_equipment_registration`
+## Current schema
 
-История ранних миграций сведена к одному снимку финальной схемы — [`0007_equipment_registration`](versions/0007_equipment_registration.py). У него нет родительской ревизии (`down_revision = None`); этот файл создаёт актуальные таблицы, типы PostgreSQL, ограничения, индексы и триггеры.
+There is one baseline migration, `0001_current_schema`, which creates the final schema from an empty PostgreSQL database. The schema follows the [ER diagram](../../../НОВАЯ%20БД.md) and the SQLAlchemy models in `backend/app/`.
 
-Снимок включает десять таблиц: `users`, `substations`, `edge_nodes`, `cameras`, `roi_zones`, `request_types`, `access_requests`, `detections`, `alerts`, `audit_log`. В нём уже учтены составной ключ камеры `(substation_id, camera_id)`, ссылки детекций и зон по этой паре, уникальность `alerts.detection_id`, хранение `detections.file`, отсутствие `detections.is_alert` и `alerts.received_at`, а также ограничения и триггеры заявок и журнала.
+Cameras are keyed by `(node_id, camera_id)`. Detections carry that pair as a composite foreign key and use their UUID `id` as the Kafka event ID. `camera_log` stores camera status history. Alerts point to detections through a unique UUID foreign key. The schema has no ROI tables or fields. Audit records store the actor, action, entity and timestamp.
 
-Ревизия `0007_equipment_registration` также отражает финальные изменения регистрации оборудования:
+The baseline creates the PostgreSQL enum types before the tables that use them. It also installs the triggers for append-only audit records, automatic request timestamps and immutable node substations.
 
-- `edge_nodes.api_key_hash` и `cameras.rtsp_url` допускают `NULL`, чтобы узел и камера могли появиться в каталоге до ручной настройки реквизитов;
-- функция `next_edge_node_id()` выдаёт незанятый ID узла и использует транзакционную advisory-блокировку, чтобы не пересечься с ID, уже поступившими из Kafka;
-- `next_edge_node_id()` установлена как значение по умолчанию для `edge_nodes.id`.
+When resetting a database, recreate only the project's PostgreSQL database before applying this baseline. The Kafka and MinIO volumes are independent and are not part of the database reset.
 
-Отсутствие ключа не разрешает узлу аутентификацию. Камере без RTSP-адреса адрес не придумывается.
+## Applying migrations
 
-## Применение
-
-При запуске Compose сервис `migrate` выполняет `alembic upgrade head` до запуска Flask и consumer. Команды ниже выполняются в PowerShell из `central-service`:
+The Compose `migrate` service runs `alembic upgrade head` before Flask and the Kafka consumer start. From PowerShell in `central-service`:
 
 ```powershell
 docker compose up -d --build --wait
@@ -27,21 +23,7 @@ docker compose exec backend alembic check
 docker compose exec backend flask --app app seed-demo
 ```
 
-Для пустой базы новая ревизия создаст всю схему. Уже существующая БД с актуальной схемой и отметкой `0007_equipment_registration` останется без изменений.
-
-История `0001`–`0006` удалена. Поэтому БД, где в `alembic_version` записана одна из этих старых ревизий (включая `0006_detection_decision`), не может автоматически перейти на новый снимок: Alembic не найдёт старую ревизию. Для пустой локальной БД пересоздайте базу/том и запустите Compose заново. Если в такой БД есть нужные данные, сначала сохраните резервную копию и перенесите данные отдельно; не отмечайте её как `0007` без проверки схемы — это пропустит создание объектов финальной ревизии.
-
-Демоданные загружает отдельная команда `seed-demo`; повторный запуск для существующего кода `DEMO-PS-01` сохраняет записи. При первом создании она выдаёт ключ узла один раз и хранит в БД его хеш. Узел без настроенного ключа не сможет пройти аутентификацию.
-
-| Объект | Значение |
-|---|---|
-| Подстанция | `DEMO-PS-01` («Учебная подстанция») |
-| Узел и камера | `demo-edge-01`, `demo-camera-01` |
-| Заявка | «Демонстрационный обход», статус `active`, один человек |
-| Период | 23 ноября 2026 года с 09:00 до 12:00 UTC (с 12:00 до 15:00 по Москве) |
-| Автор | Служебная заблокированная учётная запись `demo_seed_author` |
-
-Чтобы найти камеру, укажите ID подстанции и локальный номер камеры, выведенные командой `seed-demo`:
+`show-camera` now takes `node_id` and `camera_id`:
 
 ```powershell
 docker compose exec backend flask --app app show-camera 1 1

@@ -65,14 +65,17 @@ def register_commands(app: Flask) -> None:
             )
             if station_id is None:
                 click.echo(f"Подстанция {DEMO_CODE} уже существует. Данные сохранены.")
+                existing_station_id = session.scalar(
+                    select(Substation.id).where(Substation.code == DEMO_CODE)
+                )
                 camera_ids = session.execute(
-                    select(Camera.substation_id, Camera.camera_id)
-                    .join(Substation, Camera.substation_id == Substation.id)
-                    .where(Substation.code == DEMO_CODE)
-                    .order_by(Camera.camera_id)
+                    select(Camera.node_id, Camera.camera_id)
+                    .join(EdgeNode, EdgeNode.id == Camera.node_id)
+                    .where(EdgeNode.substation_id == existing_station_id)
+                    .order_by(Camera.node_id, Camera.camera_id)
                 ).all()
-                for station_id, camera_id in camera_ids:
-                    click.echo(f"Камера {station_id}:{camera_id}.")
+                for existing_node_id, camera_id in camera_ids:
+                    click.echo(f"Камера {existing_node_id}:{camera_id}.")
                 return
 
             if session.scalar(select(User.id).where(User.login == AUTHOR_LOGIN)) is not None:
@@ -103,7 +106,6 @@ def register_commands(app: Flask) -> None:
             camera = Camera(
                 camera_id=1,
                 name=CAMERA_NAME,
-                substation_id=station_id,
                 node_id=node.id,
                 rtsp_url="rtsp://camera.example.invalid/demo",
             )
@@ -123,19 +125,19 @@ def register_commands(app: Flask) -> None:
 
         click.echo(
             f"Создана подстанция {DEMO_CODE}, узел ID {node_id}, "
-            f"камера {station_id}:{camera_id}, заявка ID {request_id}."
+            f"камера {node_id}:{camera_id}, заявка ID {request_id}."
         )
         if supplied_key is None:
             click.echo(f"API-ключ демонстрационного узла (показывается один раз): {node_key}")
 
     @app.cli.command("show-camera")
-    @click.argument("substation_id", type=int)
+    @click.argument("node_id", type=int)
     @click.argument("camera_id", type=int)
-    def show_camera(substation_id: int, camera_id: int) -> None:
-        """Показать камеру по ID подстанции и номеру камеры."""
-        camera = get_session().get(Camera, (substation_id, camera_id))
+    def show_camera(node_id: int, camera_id: int) -> None:
+        """Показать камеру по ID узла и номеру камеры."""
+        camera = get_session().get(Camera, (node_id, camera_id))
         if camera is None:
-            raise click.ClickException(f"Камера {substation_id}:{camera_id} не найдена.")
-        click.echo(f"Камера: {camera.name} ({substation_id}:{camera_id})")
-        click.echo(f"Подстанция: {camera.substation.name} ({camera.substation.code})")
-        click.echo(f"Узел: {camera.node.name if camera.node else 'не назначен'}")
+            raise click.ClickException(f"Камера {node_id}:{camera_id} не найдена.")
+        click.echo(f"Камера: {camera.name} ({node_id}:{camera_id})")
+        click.echo(f"Подстанция: {camera.node.substation.name} ({camera.node.substation.code})")
+        click.echo(f"Узел: {camera.node.name}")

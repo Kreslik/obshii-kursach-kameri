@@ -42,6 +42,7 @@ central-service/
 │   │   └── components/                cameraGrid.js, alertFeed.js, alertCard.js,
 │   │                                  filters.js, recordTable.js
 │   └── Dockerfile                     Образ nginx со статикой интерфейса
+├── docs/                             kafka-contract.md Единый контракт сообщений Kafka
 ├── deploy/                            nginx.conf
 ├── compose.yaml                       Frontend, Flask, migrate, consumer, Kafka, PostgreSQL, Redis и MinIO
 ├── .env.example                       Имена переменных и локальные параметры
@@ -53,10 +54,10 @@ central-service/
 
 | Задача | Файлы и границы ответственности |
 |---|---|
-| Приём события из Kafka | `node_events/schemas.py` разбирает согласованный JSON. `events.py` записывает данные. `consumer.py` читает топики и подтверждает offset после завершения транзакции. |
+| Приём события из Kafka | Единый wire-формат и примеры описаны в [контракте Kafka](docs/kafka-contract.md); consumer проверяет этот формат перед записью. |
 | Принять решение о тревоге | `alerts/service.py` выбирает заявку и создаёт тревогу для новой детекции. Ограничение `UNIQUE(alerts.detection_id)` действует в PostgreSQL. |
 | Показать и обработать тревогу | `realtime/alerts_socket.py` предназначен для оповещений после сохранения тревоги. На клиенте `alertsSocket.js` открывает соединение, `alertFeed.js` и `alertCard.js` отвечают за ленту и карточку. Обработка решения диспетчера относится к `alerts/service.py`, запись действия — к `audit/service.py`. |
-| Контроль узла | `monitoring/heartbeat.py` обновляет время связи и статус конкретного узла. Автоматический переход в offline при прекращении heartbeat остаётся задачей для watchdog. |
+| Контроль узла | `monitoring/heartbeat.py` обновляет время связи, а `monitoring/watchdog.py` переводит узел в `offline`, если heartbeat не поступал 45 секунд. Текущее состояние видно в панели; автоматические переходы online/offline не добавляют строк в `audit_log`. |
 | Подготовить отчёт | `reports/queries.py` предназначен для расчёта показателей, `reports/export.py` — для формирования CSV и XLSX, `frontend/src/pages/reports.js` — для страницы аналитики. |
 
 ## Запуск центра
@@ -68,7 +69,7 @@ New-Item -ItemType Directory -Force deploy/tls
 openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -keyout deploy/tls/localhost.key -out deploy/tls/localhost.crt
 ```
 
-Миграции сведены к одному базовому снимку `0007_equipment_registration`, который создаёт финальную схему PostgreSQL, включая nullable-реквизиты оборудования и безопасную выдачу ID узлам. При старте `migrate` выполняет `alembic upgrade head`, затем запускаются Flask и consumer. Если в существующей БД записана старая ревизия `0001`–`0006`, сначала сохраните нужные данные и подготовьте чистую БД: старые файлы миграций удалены, автоматического перехода с них больше нет. [Описание схемы и перехода](backend/migrations/README.md) · [ER-диаграмма](../БД%20центра.md)
+Единственная миграция `0001_current_schema` создаёт конечную схему PostgreSQL: камеры с ключом `(node_id, camera_id)`, `camera_log`, UUID детекций и неизменяемую подстанцию узла. При старте `migrate` выполняет `alembic upgrade head`, затем запускаются Flask и consumer. [Описание схемы и миграции](backend/migrations/README.md) · [Целевая ER-диаграмма](../НОВАЯ%20БД.md)
 
 ```powershell
 docker compose up -d --build --wait
@@ -77,26 +78,17 @@ docker compose exec backend alembic current
 docker compose logs --tail 20 consumer
 ```
 
-Веб-интерфейс доступен на `https://localhost:8443/`, проверка Flask — `GET /api/v1/health`. Для стенда, которому нужны только события, достаточно `docker compose up -d --build consumer`. Демонстрационные данные загружаются отдельно. В выводе `seed-demo` пара `1:1` означает подстанцию № 1 и камеру № 1. Для другой пары подставьте свои значения.
+Веб-интерфейс доступен на `https://localhost:8443/`, проверка Flask — `GET /api/v1/health`. Для стенда, которому нужны только события, достаточно `docker compose up -d --build consumer`. Демонстрационные данные загружаются отдельно. В выводе `seed-demo` пара `node_id:camera_id` обозначает узел и камеру. Для другой пары подставьте свои значения.
 
 ```powershell
 docker compose exec backend flask --app app seed-demo
 docker compose exec backend flask --app app show-camera 1 1
 ```
 
-### Самый быстрый способ добавления в кафка чего то:
+### Публикация сообщений Kafka
 
-Вам не нужно ничего устанавливать, так как утилиты Kafka уже есть внутри вашего Docker-контейнера. Этот способ идеален для отправки пары тестовых JSON-сообщений.
+Формат JSON, ключи и валидные примеры находятся в [контракте Kafka](docs/kafka-contract.md). Producer должен передавать канонические имена полей и Kafka key из контракта; сообщения с прежними `Camera_id`, `Sender`, `Viable` или `Time` consumer отклоняет.
 
-powershell
-
-docker exec -it central-service-kafka-1 /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic node.heartbeat
-
-После ввода команды вы попадете в интерактивный режим (курсор будет мигать). Просто вставьте ваш JSON и нажмите **Enter**:
-
-json
-
-{"node_id": 1, "Time": "2026-11-25T12:00:00+03:00"}
 
 ## Панель диспетчера на локальном стенде
 
@@ -118,8 +110,8 @@ docker compose exec backend flask --app app create-dispatcher operator
 | `GET /api/v1/catalog/request-types` | Справочник типов работ для формы заявки |
 | `POST /api/v1/catalog/substations` | Администратор. Принимает `code`, `name`, необязательный `address`. Возвращает 201 и числовой `id`; повтор кода возвращает 409 с `field: "code"` |
 | `POST /api/v1/catalog/substations/<substation_id>/nodes` | Администратор. Принимает `name`, PostgreSQL назначает `node_id`, возвращает оба номера и имя |
-| `PATCH /api/v1/catalog/nodes/<node_id>` | Администратор. Принимает только `{"name":"Новое название"}`. Возвращает сохранённое имя |
-| `PATCH /api/v1/catalog/substations/<substation_id>/cameras/<camera_id>` | То же для камеры по паре из ID подстанции и локального номера |
+| `PATCH /api/v1/catalog/nodes/<node_id>` | Администратор. Принимает `{"name":"Новое название"}`; попытка передать `substation_id` возвращает понятную ошибку, подстанция узла неизменяема |
+| `PATCH /api/v1/catalog/nodes/<node_id>/cameras/<camera_id>` | Переименовать камеру по составному ключу. Старый маршрут через подстанцию сохранён для уникального номера камеры и возвращает 409, если найдено несколько совпадений |
 | `GET /api/v1/requests` | Список заявок с прежним форматом ответа, фильтрами и пагинацией. Требуется сессия диспетчера или администратора |
 | `POST /api/v1/requests` | Создание заявки со статусом по текущему времени. `created_by` берётся из сессии |
 | `GET /api/v1/requests/<id>` | Карточка с реквизитами, подстанцией, типом, автором и комментарием |
@@ -148,27 +140,23 @@ docker compose exec backend flask --app app create-admin catalog-admin
 docker compose exec backend flask --app app create-dispatcher catalog-reader
 ```
 
-1. Войдите как `catalog-admin` на `https://localhost:28443/`. Создайте две подстанции. У каждой, в том числе пустой, нажмите «+ Узел», задайте имя и скопируйте пару `Sender` и `node_id` из карточки узла.
-2. В этой же вкладке PowerShell введите выданные формой ID для `Sender`. Выберите три последовательных свободных ID узлов на этом стенде. Функция ниже публикует события и ждёт подтверждения их обработки группой Kafka.
+1. Войдите как `catalog-admin` на `https://localhost:28443/`. Создайте подстанцию и узел. Узел должен быть зарегистрирован заранее; первое корректное событие `camera.status` автоматически создаёт отсутствующую камеру с именем `Камера <camera_id>`. Подстанцию можно выбрать при создании узла; после создания API не разрешает её изменить.
+2. В этой же вкладке PowerShell укажите ID зарегистрированного узла. Функция ниже публикует сообщения по [контракту Kafka](docs/kafka-contract.md) и ждёт подтверждения обработки группой.
 
    ```powershell
-   $north = [int](Read-Host 'Sender первой подстанции')
-   $south = [int](Read-Host 'Sender второй подстанции')
-   $node = [int](Read-Host 'Первый из трёх свободных ID узлов, например 8001')
+   $node = [int](Read-Host 'ID зарегистрированного узла')
    $tests = (Resolve-Path backend/tests).Path
    function Send-Phase($phase) {
-       docker compose run --rm --no-deps --volume "${tests}:/tests:ro" consumer python /tests/catalog_scenario.py $phase $north $south $node
+       docker compose run --rm --no-deps -e PYTHONPATH=/srv/central --volume "${tests}:/tests:ro" consumer python /tests/catalog_scenario.py $phase $node
    }
-   Send-Phase discover
+    Send-Phase discover
    ```
 
-3. В открытой панели переключите фильтр между подстанциями. У каждой должна появиться своя камера № 1. У первой камеры статус «В сети» и пока нет назначенного узла. У второй — камера отключена, узел обнаружен, heartbeat ещё не поступал.
-4. Выполните `Send-Phase identify`, затем `Send-Phase link`. Теперь оба узла в сети, у первой камеры появилось явное назначение. Кнопками «Переименовать» задайте новые имена первому узлу и его камере.
-5. Выполните `Send-Phase offline`. Первая камера выключится. В этой фазе повторяется один UUID и отправляются запоздалые события камеры и узла. Имена, число строк и последнее время heartbeat должны сохраниться. Выполните `Send-Phase online` и дождитесь включения камеры в той же вкладке браузера.
-6. Выполните `Send-Phase invalid` и `docker compose logs --tail 30 consumer`. Для статуса и heartbeat с неизвестным `Sender` должны появиться причины отказа. Новая подстанция и оборудование не создаются.
-7. В отдельном профиле браузера войдите как `catalog-reader`. Оборудование доступно для просмотра. Кнопки создания и переименования доступны администратору. Прямой POST или PATCH из сессии диспетчера возвращает 403, без сессии — 401.
+3. Выполните `Send-Phase discover`: если камера ещё не зарегистрирована на узле, consumer создаст её по паре `(node_id, camera_id)` и сохранит состояние. `identify` отправляет heartbeat. `offline` публикует повтор статуса, более старое событие и старый heartbeat; агрегированные состояния не откатываются назад по времени. `online` возвращает активный статус камеры.
+4. Выполните `Send-Phase invalid` и `docker compose logs --tail 30 consumer`. Consumer отклонит сообщения для незарегистрированного узла и не создаст запись узла.
+5. В отдельном профиле браузера войдите как `catalog-reader`. Оборудование доступно для просмотра. Кнопки создания и переименования доступны администратору. Прямой POST или PATCH из сессии диспетчера возвращает 403, без сессии — 401.
 
-При настройке рабочего отправителя укажите скопированную пару: `Sender` в heartbeat и `node_id` в статусе камеры для явного назначения. Heartbeat нового узла принимается после его создания в панели. Старый heartbeat без `Sender` работает для существующего узла. Первый heartbeat переводит созданный узел в «В сети».
+Сценарии используют канонические имена полей и Kafka key. Producer с прежними `Camera_id`, `Sender`, `Viable`, `Time`, `person_count` или `zone_id` нужно обновить до публикации в текущие топики.
 
 На тестовом стенде можно запустить автоматические проверки на временных схемах PostgreSQL и отдельных топиках Kafka:
 
@@ -235,55 +223,15 @@ docker compose run --rm --no-deps -e TEST_POSTGRES=1 --volume "${testsDir}:/test
 
 2. В «Последних детекциях» выбранной подстанции должны появиться две строки. Первая содержит номер заявки, вторая — номер тревоги. В ленте должна появиться ровно одна новая тревога. Откройте её и сравните время обнаружения и время создания тревоги.
 
-## Контракт Kafka для разработчика узла
+## API: камеры и события
 
-Узел публикует JSON в UTF-8. Для `camera.status` и `camera.detections` ключ Kafka — отдельная строка `ID подстанции:номер камеры` без пробелов. Для обоих примеров ниже это `10:1`. JSON-имена регистрозависимы. `Sender` — числовой ID зарегистрированной подстанции, `id` — UUID события. При повторной отправке узел сохраняет тот же UUID и содержание.
+Идентификация камеры, ответы каталога, переименование, состояния узла/камеры и UUID детекций описаны в [справочнике API](docs/api.md).
 
-**`camera.status`**
+## Kafka: контракт, подключение и обработка
 
-```json
-{"id":"d38b1cf9-c27b-4a03-b662-b40cf9510da9","Camera_id":1,"Time":"2026-11-25T10:00:00+03:00","Viable":false,"Sender":10}
-```
+Единый источник формата сообщений, типов полей, сериализации ключей и примеров — [контракт Kafka](docs/kafka-contract.md). Здесь остаются только настройки развёртывания и обработка доставки.
 
-`Viable: true` задаёт `online`, `false` — `offline`. На существующей подстанции первое событие создаёт камеру с именем `Камера <Camera_id>`. Без поля `node_id` новая камера остаётся без назначения, у известной камеры сохраняется прежняя связь. Для назначения передайте числовой `node_id` вместе с полями примера. Если heartbeat этого узла ещё не пришёл, центр регистрирует его на указанной подстанции со статусом `offline` и пустым временем heartbeat. Противоречащее существующей привязке или подстанции сообщение получает отказ.
-
-Каждое новое принятое событие попадает в `audit_log`. Состояние меняется при первом событии или при `Time` позже сохранённого `cameras.status_at`. При равном времени действует первое принятое состояние. В журнале остаются и запоздалые сообщения. Переименованные вручную камеры и узлы сохраняют свои имена при следующих событиях.
-
-**`camera.detections`**
-
-```json
-{"id":"59639911-f069-4f59-befb-0f17b6290d3c","camera_id":1,"zone_id":101,"detected_time":"2026-11-25T09:59:50+03:00","person_count":1,"confidence":0.99,"is_alert":true,"file":"frames/example.jpg","Sender":10}
-```
-
-Оба события адресуют камеру по составному ключу `(substation_id, camera_id)`. `zone_id` — ID зоны из справочника `roi_zones`, принадлежащей этой камере. Если зона не определена, передайте `"zone_id": null`. `Time` и `detected_time` — ISO 8601 с часовым поясом. `person_count` — целое число от 1 до 32767, `confidence` — число от 0 до 1.
-
-Consumer сохраняет UUID, время обнаружения, камеру, зону, количество людей, уверенность модели и исходный путь `file`. Флаг `is_alert=true` означает, что человек пересёк запрещённую зону. Поле обязательно во входном JSON.
-
-| Событие | Результат одной транзакции |
-|---|---|
-| `is_alert=false` | Детекция и запись журнала. `matched_request_id` остаётся NULL. |
-| `is_alert=true`, заявка подходит | Детекция со ссылкой на заявку и запись журнала. |
-| `is_alert=true`, подходящих заявок нет | Детекция, запись журнала и одна тревога `new`. Подстанция и узел берутся из камеры, `alerts.created_at` выставляет центральная PostgreSQL. |
-
-Центр ищет активную заявку той же подстанции с `deleted_at IS NULL` по включительному интервалу `valid_from <= detected_time <= valid_to`. При пересечении интервалов приоритет имеет самое позднее начало, при равенстве — меньший ID. Поэтому поздняя доставка обрабатывается по времени съёмки. Для камеры без назначенного узла допустимы первые два исхода. Если требуется тревога, consumer откатывает событие, сохраняет причину в `kafka.rejected` и подтверждает offset после фиксации отказа.
-
-**`node.heartbeat`.** Ключ Kafka — десятичная строка `node_id`, в обоих примерах ниже — `7`. Для нового узла отправьте числовой ID подстанции, который показал центр после создания:
-
-```json
-{"node_id":7,"Sender":10,"Time":"2026-11-25T11:59:50+03:00"}
-```
-
-Для известного узла сохраняется прежний формат:
-
-```json
-{"node_id":7,"Time":"2026-11-25T12:00:00+03:00"}
-```
-
-`node_id` — положительный ID, уникальный во всём центре. Неизвестный узел с корректным `Sender` получает имя `Узел <node_id>`; если администратор занял такое имя на этой подстанции, добавляется числовой суффикс. Первое или строго более новое время обновляет `last_heartbeat_at` и переводит узел в `online`. Без `Sender` неизвестный узел получает отказ, как и известный узел с противоречащим `Sender`. Дубликат или более старое время сохраняют прежнее состояние. Успешный heartbeat не требует UUID. Причина отказа и координаты Kafka сохраняются в `audit_log`.
-
-Исходников рабочего отправителя подстанции в этом репозитории нет. Тестовые отправители находятся в `backend/tests/`. На стороне узла добавьте `Sender` в heartbeat для первичной регистрации (его можно отправлять всегда) и `node_id` в статус камеры для явного назначения. Одни только `Sender` и `Camera_id` идентифицируют камеру. Источником ID подстанции служит форма центра. Финальная схема `0007_equipment_registration` разрешает NULL в `edge_nodes.api_key_hash` и `cameras.rtsp_url`. Запись об обнаружении не выдаёт узлу ключ, вход без настроенного ключа запрещён.
-
-В архитектуре указан интервал отправки 10–15 секунд и ориентир потери связи в 2–3 пропущенных интервала. Точный порог в секундах пока открыт. Поэтому даже долго лежавшее в Kafka сообщение с `Time` строго позже последнего известного времени восстанавливает `online`; более раннее или равное время не оживляет отключённый узел.
+> Consumer проверяет Kafka key по `node_id` и `camera_id`, требует зарегистрированный узел, UUID события и время с часовым поясом. Статус камеры сохраняется в `camera_log`; UUID детекции становится `detections.id`.
 
 ### Подключение
 
@@ -291,56 +239,21 @@ Consumer сохраняет UUID, время обнаружения, камер�
 |---|---|---|
 | `KAFKA_STATUS_TOPIC` | `camera.status` | Топик состояний |
 | `KAFKA_DETECTIONS_TOPIC` | `camera.detections` | Топик детекций |
-| `KAFKA_HEARTBEAT_TOPIC` | `node.heartbeat` | Топик связи и первичной регистрации узлов |
+| `KAFKA_HEARTBEAT_TOPIC` | `node.heartbeat` | Топик heartbeat |
 | `KAFKA_GROUP_ID` | `central-camera-events` | Группа центра. Её имя сохраняют при перезапуске для продолжения с подтверждённой позиции |
 | `KAFKA_BIND_ADDRESS`, `KAFKA_PORT` | `127.0.0.1`, `9092` | Адрес публикации клиентского порта на хосте центра |
 | `KAFKA_ADVERTISED_HOST` | `localhost` | Имя или IP, которое брокер сообщает внешнему producer |
 
-Из Docker-сети центра адрес брокера — `kafka:9092`. Локальный producer подключается к `localhost:9092`. Для узла на другой машине с настройками по умолчанию можно пробросить этот порт через SSH с узла: `ssh -N -L 9092:127.0.0.1:9092 user@center`. Producer подключается к `localhost:9092` на стороне туннеля. Для связи через защищённую частную сеть задайте в `.env` IP интерфейса в `KAFKA_BIND_ADDRESS` и достижимое с узла имя в `KAFKA_ADVERTISED_HOST`. Локальный listener использует `PLAINTEXT`; аутентификацию отдельного узла по `Sender` он не выполняет.
+Из Docker-сети адрес брокера — `kafka:9092`. Локальный producer подключается к `localhost:9092`. Для узла на другой машине можно пробросить этот порт через SSH с узла: `ssh -N -L 9092:127.0.0.1:9092 user@center`. Для частной сети задайте в `.env` IP интерфейса в `KAFKA_BIND_ADDRESS` и достижимое с узла имя в `KAFKA_ADVERTISED_HOST`. Listener использует `PLAINTEXT`; аутентификацию отдельного узла Kafka не выполняет.
 
 Compose поднимает один брокер Apache Kafka в режиме KRaft с томом `kafka_data`. Consumer создаёт недостающие топики (одна партиция, одна реплика) и подписывается на все три. [Образ Apache Kafka](https://kafka.apache.org/41/getting-started/docker/)
 
 ### Подтверждение доставки
 
-Для обоих топиков камер consumer фиксирует UUID, детекцию или изменение статуса и связанные записи в одной транзакции PostgreSQL. После COMMIT он синхронно подтверждает offset сообщения. Ошибка записи тревоги или самого COMMIT откатывает транзакцию и оставляет offset для повторной доставки. Старые записи журнала сравниваются в прежнем формате. В новых деталях детекции хранится SHA-256 нормализованного содержимого для проверки конфликта UUID. Точный повтор сохраняет прежнее решение, даже если заявка с тех пор изменилась.
+Consumer сохраняет сообщение и связанные записи в одной транзакции PostgreSQL, затем синхронно подтверждает Kafka offset. Ошибка записи или COMMIT откатывает транзакцию и оставляет сообщение для повторной доставки. Повтор с тем же UUID и тем же содержимым идемпотентен; конфликт UUID с другим содержимым фиксируется как отказ.
 
-При неизвестном Sender, неверном ключе, чужой зоне, некорректном теле или конфликте UUID consumer фиксирует `kafka.rejected` с причиной и координатами сообщения. Детекция от неизвестной камеры также получает отказ. Подтверждение следует за COMMIT записи отказа.
+При некорректном теле, ключе, неизвестном узле или камере, конфликте UUID либо другой бизнес-ошибке consumer записывает `kafka.rejected` с причиной и координатами сообщения. Offset подтверждается после фиксации отказа в PostgreSQL.
 
-### Ручная публикация тестовым producer
-
-После `seed-demo` укажите ID подстанции, камеры и узла из выведенных данных. Следующие команды публикуют по одному сообщению каждого вида. Для повтора используйте те же переменные.
-
-```powershell
-$station = 1
-$camera = 1
-$key = '{0}:{1}' -f $station,$camera
-$time = [DateTimeOffset]::UtcNow.ToString('o')
-$status = @{ id = [guid]::NewGuid().ToString(); Camera_id = $camera; Time = $time; Viable = $true; Sender = $station }
-$detection = @{ id = [guid]::NewGuid().ToString(); camera_id = $camera; zone_id = $null; detected_time = $time; person_count = 1; confidence = 0.99; is_alert = $true; file = 'frames/example.jpg'; Sender = $station }
-$statusTopic = docker compose exec -T consumer printenv KAFKA_STATUS_TOPIC
-$detectionTopic = docker compose exec -T consumer printenv KAFKA_DETECTIONS_TOPIC
-# Heartbeat узла на подстанции $station.
-$nodeId = 1
-$heartbeat = @{ node_id = $nodeId; Sender = $station; Time = $time }
-$heartbeatTopic = docker compose exec -T consumer printenv KAFKA_HEARTBEAT_TOPIC
-"$key|$(ConvertTo-Json -Compress $status)" | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 --topic $statusTopic --property parse.key=true --property 'key.separator=|'
-"$key|$(ConvertTo-Json -Compress $detection)" | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 --topic $detectionTopic --property parse.key=true --property 'key.separator=|'
-"$nodeId|$(ConvertTo-Json -Compress $heartbeat)" | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 --topic $heartbeatTopic --property parse.key=true --property 'key.separator=|'
-```
-
-Проверить результат можно в PostgreSQL. Команда открывает `psql` с настройками контейнера.
-
-```powershell
-docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-```
-
-```sql
-SELECT substation_id, camera_id, status, status_at FROM cameras;
-SELECT event_uuid, substation_id, camera_id, roi_id, detected_at, matched_request_id, file FROM detections;
-SELECT detection_id, substation_id, node_id, status, created_at FROM alerts;
-SELECT id, substation_id, last_heartbeat_at, status FROM edge_nodes;
-SELECT action, event_uuid, details FROM audit_log ORDER BY id DESC LIMIT 10;
-```
 
 ## Проверка на отдельной БД и брокере
 
@@ -362,7 +275,7 @@ docker compose -p central-kafka-test down -v
 
 **Проверка заявок, 30 ноября 2026 года.** На отдельной тестовой PostgreSQL прошли 4 теста создания, карточки, прав, аудита, удаления, проверки периода, автоматических переходов и параллельной активации. На реальном Kafka-брокере прошли 2 целевых теста обработки детекций, включая позднюю доставку события, произошедшего в период заявки, и повторное получение. Все 5 тестов прежнего списка заявок, включая фильтры, поиск и пагинацию, также прошли. В полном наборе из 22 backend-тестов прошёл 21; один тест регистрации оборудования завершился ошибкой, потому что его сценарий назначает `node_id=77`, отсутствующий в `edge_nodes`. Проверки JavaScript (`node --check`) и `git diff --check` прошли. Проверки выполнены через Flask test client и тестового Kafka-consumer; фактический вход и действия в браузере отдельно не автоматизировались.
 
-Историческая проверка до свёртки миграций: архив `central-before-0006-1795643700866.dump` восстановлен в отдельную БД `restore_pre0006`. Число строк и контрольные суммы содержимого совпали во всех десяти таблицах и в `alembic_version`. Проверка миграции на восстановленной БД прошла. Основная БД затем перешла на `0006_detection_decision`, обе прежние детекции сохранились, `alembic check` не обнаружил расхождений. Группа `central-camera-events` получила партиции всех трёх топиков, HTTP-проверка backend вернула 200. Этот журнал описывает старую цепочку; актуальный способ создания схемы — базовая ревизия `0007_equipment_registration`.
+Схема создаётся с нуля миграцией `0001_current_schema`; старая цепочка миграций удалена.
 
 **Предыдущий прогон, 25 ноября 2026 года (ревизия 0005).** Тогда на PostgreSQL 16 и Kafka 4.1.2 прошли 6 тестов:
 

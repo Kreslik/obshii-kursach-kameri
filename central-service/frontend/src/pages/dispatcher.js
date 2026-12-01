@@ -150,7 +150,7 @@ function dashboard(operator) {
           station.nodes.push({ id: result.node_id, name: result.name, status: "offline", last_heartbeat_at: null });
         }
         showEquipment(displayed.station);
-        equipmentNotice.textContent = "Узел создан. Sender " + result.substation_id + ", node_id " + result.node_id + ".";
+        equipmentNotice.textContent = "Узел создан на подстанции №" + result.substation_id + ". node_id: " + result.node_id + ".";
       });
       return;
     }
@@ -158,7 +158,7 @@ function dashboard(operator) {
       if (target) {
         const station = stations.find(item => item.id === target.stationId);
         const device = target.cameraId != null
-          ? station?.cameras.find(camera => camera.camera_id === target.cameraId)
+          ? station?.cameras.find(camera => camera.camera_id === target.cameraId && camera.node_id === target.nodeId)
           : station?.nodes.find(node => node.id === target.nodeId);
         if (device) device.name = result.name;
         equipmentNotice.textContent = "Сохранено название «" + result.name + "».";
@@ -171,7 +171,7 @@ function dashboard(operator) {
       if (!stations.some(item => item.id === result.id)) stations.push({ ...result, nodes: [], cameras: [] });
       displayed = { station: id, alerts: 1, detections: 1 };
       showEquipment(id);
-      equipmentNotice.textContent = "Подстанция «" + result.name + "» создана. В настройках узла укажите Sender " + id + ".";
+      equipmentNotice.textContent = "Подстанция «" + result.name + "» создана. Создайте на ней узел и используйте его node_id в сообщениях Kafka.";
       // The previous rows and timestamp describe a different filter.
       hasSnapshot = false;
       alertIds.clear();
@@ -269,11 +269,13 @@ function dashboard(operator) {
     const nextStatuses = new Map();
     for (const station of nextStations) {
       for (const camera of station.cameras) {
-        const cameraKey = station.id + ":" + camera.camera_id;
-        nextStatuses.set(cameraKey, { stationId: String(station.id), nodeId: camera.node_id, status: camera.status });
+        const cameraKey = station.id + ":" + camera.node_id + ":" + camera.camera_id;
+        nextStatuses.set(cameraKey, {
+          stationId: String(station.id), nodeId: camera.node_id, isActive: camera.is_active,
+        });
         const previous = equipmentVisibility.previousStatuses.get(cameraKey);
-        if (!previous || previous.status === camera.status) continue;
-        const change = camera.status === "offline" ? "offline" : "online";
+        if (!previous || previous.isActive === camera.is_active) continue;
+        const change = camera.is_active ? "active" : "inactive";
         const stationKey = String(station.id);
         const nodeKey = stationKey + ":" + camera.node_id;
         if (equipmentVisibility.collapsedStations.has(stationKey)) {
@@ -287,15 +289,16 @@ function dashboard(operator) {
   }
 
   function recordCameraStatusEvent(event) {
-    if (!Number.isInteger(event.camera_id) || !["online", "offline"].includes(event.status)) return;
+    if (!Number.isInteger(event.node_id) || !Number.isInteger(event.camera_id)
+      || typeof event.is_active !== "boolean") return;
     const stationKey = String(event.substation_id);
-    const cameraKey = stationKey + ":" + event.camera_id;
+    const cameraKey = stationKey + ":" + event.node_id + ":" + event.camera_id;
     const current = equipmentVisibility.previousStatuses.get(cameraKey);
-    const previousStatus = event.previous_status ?? current?.status;
-    const nodeId = event.node_id ?? current?.nodeId;
-    if (previousStatus && previousStatus !== event.status) {
+    const previousIsActive = event.previous_is_active ?? current?.isActive;
+    const nodeId = event.node_id;
+    if (typeof previousIsActive === "boolean" && previousIsActive !== event.is_active) {
       const nodeKey = stationKey + ":" + nodeId;
-      const change = event.status === "offline" ? "offline" : "online";
+      const change = event.is_active ? "active" : "inactive";
       if (equipmentVisibility.collapsedStations.has(stationKey)) {
         addStatusChange(equipmentVisibility.stationChanges, stationKey, change);
       } else if (nodeId != null && equipmentVisibility.collapsedNodes.has(nodeKey)) {
@@ -303,12 +306,12 @@ function dashboard(operator) {
       }
     }
     equipmentVisibility.previousStatuses.set(cameraKey, {
-      stationId: stationKey, nodeId, status: event.status,
+      stationId: stationKey, nodeId, isActive: event.is_active,
     });
   }
 
   function addStatusChange(collection, key, status) {
-    const counts = collection.get(key) ?? { offline: 0, online: 0 };
+    const counts = collection.get(key) ?? { inactive: 0, active: 0 };
     counts[status] += 1;
     collection.set(key, counts);
   }

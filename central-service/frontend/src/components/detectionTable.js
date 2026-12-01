@@ -3,7 +3,7 @@ import { element, emptyState, timestamp } from "./monitoring.js";
 
 export function detectionTable(detections) {
   if (!detections.length) return emptyState("Детекций нет.");
-  const table = recordTable(["Время обнаружения", "Подстанция", "Камера", "Зона", "Результат обработки"]);
+  const table = recordTable(["Время обнаружения", "Подстанция", "Узел", "Камера", "Результат обработки"]);
   table.setAttribute("aria-labelledby", "detections-heading");
   const region = element("div", "monitor-table-scroll");
   region.tabIndex = 0;
@@ -13,8 +13,8 @@ export function detectionTable(detections) {
     const row = table.tBodies[0].insertRow();
     row.insertCell().append(timestamp(item.detected_at));
     row.insertCell().textContent = item.substation_name;
+    row.insertCell().textContent = "№" + item.node_id;
     row.insertCell().textContent = "№" + item.camera_id + " · " + item.camera_name;
-    row.insertCell().textContent = item.roi_name ?? "Не указана";
     const result = row.insertCell();
     if (item.alert_id != null) {
       result.textContent = "Тревога №" + item.alert_id;

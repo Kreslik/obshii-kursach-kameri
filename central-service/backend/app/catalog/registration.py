@@ -4,15 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..node_events.schemas import InvalidEvent
-from .models import EdgeNode, Substation
-
-
-def require_station(session: Session, station_id: int) -> None:
-    station = session.scalar(
-        select(Substation.id).where(Substation.id == station_id).with_for_update(key_share=True, read=True)
-    )
-    if station is None:
-        raise InvalidEvent(f"Неизвестная подстанция Sender: {station_id}")
+from .models import EdgeNode
 
 
 def registered_node(session: Session, node_id: int, station_id: int | None) -> EdgeNode:

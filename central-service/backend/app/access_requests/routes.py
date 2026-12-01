@@ -218,7 +218,7 @@ def create_request():
     item = AccessRequest(**fields, created_by=g.operator.id, status=status)
     session.add(item)
     session.flush()
-    add_audit(session, item, "created", g.operator.id, request.remote_addr,
+    add_audit(session, item, "created", g.operator.id,
               {"values": request_values(item)})
     failed = commit_mutation(session)
     if failed:
@@ -263,7 +263,7 @@ def change_status(request_id, action):
         return {"error": "Статус заявки уже изменился. Обновлена актуальная карточка.", "request": current}, 409
     if action == "reject" and g.operator.role != "admin":
         return mutation_error(session, "Отклонять заявку может только администратор.", 403)
-    transition(session, item, new_status, action=action, user_id=g.operator.id, ip_address=request.remote_addr)
+    transition(session, item, new_status, action=action, user_id=g.operator.id)
     failed = commit_mutation(session)
     if failed:
         return failed
@@ -297,7 +297,7 @@ def update_request(request_id):
     item.updated_at = datetime.now(timezone.utc)
     now = datetime.now(timezone.utc)
     advance_request(session, item, now)
-    add_audit(session, item, "updated", g.operator.id, request.remote_addr,
+    add_audit(session, item, "updated", g.operator.id,
               {"before": before, "after": request_values(item)})
     failed = commit_mutation(session)
     if failed:
@@ -316,7 +316,7 @@ def delete_request(request_id):
     before = request_values(item)
     item.deleted_at = datetime.now(timezone.utc)
     item.updated_at = item.deleted_at
-    add_audit(session, item, "deleted", g.operator.id, request.remote_addr, {
+    add_audit(session, item, "deleted", g.operator.id, {
         "before": before, "deleted_at": item.deleted_at.isoformat(),
     })
     failed = commit_mutation(session)

@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 from ..catalog.registration import registered_node
 
 
-def record_heartbeat(session: Session, node_id: int, sent_at: datetime, station_id: int | None = None) -> int | None:
-    node = registered_node(session, node_id, station_id)
+def record_heartbeat(session: Session, node_id: int, sent_at: datetime) -> int | None:
+    node = registered_node(session, node_id, None)
     if node.last_heartbeat_at is None or sent_at > node.last_heartbeat_at:
         node.status = "online"
         node.last_heartbeat_at = sent_at

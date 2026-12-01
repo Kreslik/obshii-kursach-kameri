@@ -98,7 +98,12 @@ export function openEquipmentForm(host, target, signal, onSaved) {
       if (signal.aborted) return;
       message.textContent = "";
       if (errors.has(error.field)) fieldError(error.field, error.detail);
-      else message.textContent = error.detail || "Не удалось сохранить изменения. Проверьте соединение и повторите попытку.";
+      else if (error.status === 404 && target?.cameraId != null) {
+        message.textContent = "Камера " + target.nodeId + ":" + target.cameraId
+          + " не найдена. Обновите список оборудования и повторите.";
+      } else {
+        message.textContent = error.detail || "Не удалось сохранить изменения. Проверьте соединение и повторите попытку.";
+      }
     } finally {
       saving = false;
       for (const input of form.querySelectorAll("input")) input.readOnly = false;
@@ -114,7 +119,7 @@ export function openNodeForm(host, station, signal, onSaved) {
   dialog.setAttribute("aria-labelledby", title.id);
   const form = element("form", "equipment-form");
   form.setAttribute("aria-labelledby", title.id);
-  form.append(title, element("p", "monitor-secondary", "Подстанция «" + station.name + "» · Sender " + station.id));
+  form.append(title, element("p", "monitor-secondary", "Подстанция «" + station.name + "» · №" + station.id));
   const label = element("label", "", "Название узла");
   const input = element("input");
   input.name = "name";

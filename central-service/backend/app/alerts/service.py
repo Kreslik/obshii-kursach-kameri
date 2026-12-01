@@ -5,14 +5,18 @@ from sqlalchemy.orm import Session
 
 from ..access_requests.models import AccessRequest
 from ..audit.models import AuditLog
+from ..catalog.models import EdgeNode
 from ..detections.models import Detection
 from ..node_events.schemas import InvalidEvent
 from .models import Alert
 
 
-def decide_alert(session: Session, detection: Detection, zone_crossed: bool, node_id: int | None) -> Alert | None:
-    if not zone_crossed:
+def decide_alert(session: Session, detection: Detection, is_alert: bool) -> Alert | None:
+    if not is_alert:
         return
+    substation_id = session.scalar(select(EdgeNode.substation_id).where(EdgeNode.id == detection.node_id))
+    if substation_id is None:
+        raise InvalidEvent(f"Unknown node_id: {detection.node_id}")
     expired_request = exists(select(AuditLog.id).where(
         AuditLog.entity_type == "access_request",
         AuditLog.entity_id == AccessRequest.id,
@@ -20,7 +24,7 @@ def decide_alert(session: Session, detection: Detection, zone_crossed: bool, nod
     ))
     request_id = session.scalar(
         select(AccessRequest.id).where(
-            AccessRequest.substation_id == detection.substation_id,
+            AccessRequest.substation_id == substation_id,
             AccessRequest.deleted_at.is_(None),
             AccessRequest.valid_from <= detection.detected_at,
             AccessRequest.valid_to >= detection.detected_at,
@@ -38,10 +42,7 @@ def decide_alert(session: Session, detection: Detection, zone_crossed: bool, nod
     if request_id is not None:
         detection.matched_request_id = request_id
         return
-    if node_id is None:
-        raise InvalidEvent(f"Камера {detection.substation_id}:{detection.camera_id} не назначена узлу для тревоги")
-    alert = Alert(detection_id=detection.id, substation_id=detection.substation_id,
-                  node_id=node_id, status="new")
+    alert = Alert(detection_id=detection.id, status="new")
     session.add(alert)
     session.flush()
     return alert

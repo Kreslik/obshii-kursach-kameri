@@ -1,4 +1,4 @@
-"""Управление подстанциями, узлами, камерами, зонами ROI и типами заявок."""
+"""Управление подстанциями, узлами, камерами и типами заявок."""
 
 import json
 
@@ -7,7 +7,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
 from ..db import get_session
 from ..realtime import ALERT_CHANNEL
@@ -118,24 +118,47 @@ def rename_equipment(statement, station_column):
 
 @bp.patch("/nodes/<int:node_id>")
 def rename_node(node_id):
+    body = request.get_json(silent=True)
+    if isinstance(body, dict) and "substation_id" in body:
+        return {
+            "error": "Нельзя изменить подстанцию узла после его создания.",
+            "field": "substation_id",
+        }, 409
     return rename_equipment(update(EdgeNode).where(EdgeNode.id == node_id), EdgeNode.substation_id)
 
 
-@bp.patch("/substations/<int:substation_id>/cameras/<int:camera_id>")
-def rename_camera(substation_id, camera_id):
-    return rename_equipment(update(Camera).where(
-        Camera.substation_id == substation_id, Camera.camera_id == camera_id,
-    ), Camera.substation_id)
+def rename_camera_for_node(node_id, camera_id):
+    fields, error = catalog_fields(("name",))
+    if error:
+        return error
+    session = get_session()
+    updated_node_id = session.scalar(
+        update(Camera)
+        .where(Camera.node_id == node_id, Camera.camera_id == camera_id)
+        .values(**fields)
+        .returning(Camera.node_id)
+    )
+    if updated_node_id is None:
+        return {"error": "Оборудование не найдено."}, 404
+    station_id = session.scalar(select(EdgeNode.substation_id).where(EdgeNode.id == updated_node_id))
+    session.commit()
+    notify_equipment(station_id)
+    return {"node_id": node_id, "camera_id": camera_id, **fields}
+
+
+@bp.patch("/nodes/<int:node_id>/cameras/<int:camera_id>")
+def rename_camera(node_id, camera_id):
+    return rename_camera_for_node(node_id, camera_id)
 
 
 @bp.get("/equipment")
 def equipment():
     query = select(Substation).order_by(Substation.id).options(
-        selectinload(Substation.edge_nodes).load_only(
-            EdgeNode.id, EdgeNode.name, EdgeNode.status, EdgeNode.last_heartbeat_at
-        ),
-        selectinload(Substation.cameras).load_only(
-            Camera.camera_id, Camera.node_id, Camera.name, Camera.status
+        selectinload(Substation.edge_nodes).options(
+            load_only(EdgeNode.id, EdgeNode.name, EdgeNode.status, EdgeNode.last_heartbeat_at),
+            selectinload(EdgeNode.cameras).load_only(
+                Camera.node_id, Camera.camera_id, Camera.name, Camera.is_active
+            ),
         ),
     )
     items = []
@@ -147,10 +170,18 @@ def equipment():
             }
             for node in sorted(station.edge_nodes, key=lambda node: node.id)
         ]
-        cameras = [
-            {"camera_id": cam.camera_id, "name": cam.name, "status": cam.status, "node_id": cam.node_id}
-            for cam in sorted(station.cameras, key=lambda cam: cam.camera_id)
-        ]
+        cameras = []
+        for node in station.edge_nodes:
+            cameras.extend(
+                {
+                    "camera_id": cam.camera_id,
+                    "name": cam.name,
+                    "is_active": cam.is_active,
+                    "node_id": cam.node_id,
+                }
+                for cam in node.cameras
+            )
+        cameras.sort(key=lambda camera: (camera["node_id"], camera["camera_id"]))
         items.append({"id": station.id, "name": station.name, "nodes": nodes, "cameras": cameras})
     return {"items": items}
 

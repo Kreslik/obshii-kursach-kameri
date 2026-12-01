@@ -23,10 +23,9 @@ def request_values(item: AccessRequest) -> dict:
 
 
 def add_audit(session: Session, item: AccessRequest, action: str, user_id: int | None,
-              ip_address: str | None, details: dict) -> None:
+              details: dict) -> None:
     session.add(AuditLog(
         user_id=user_id,
-        ip_address=ip_address,
         action=f"access_request.{action}",
         entity_type="access_request",
         entity_id=item.id,
@@ -35,11 +34,11 @@ def add_audit(session: Session, item: AccessRequest, action: str, user_id: int |
 
 
 def transition(session: Session, item: AccessRequest, new_status: str, *, action: str,
-               user_id: int | None = None, ip_address: str | None = None) -> None:
+               user_id: int | None = None) -> None:
     previous_status = item.status
     item.status = new_status
     item.updated_at = datetime.now(timezone.utc)
-    add_audit(session, item, action, user_id, ip_address, {
+    add_audit(session, item, action, user_id, {
         "previous_status": previous_status,
         "new_status": new_status,
     })

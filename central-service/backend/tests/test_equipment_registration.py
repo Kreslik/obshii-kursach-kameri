@@ -15,9 +15,11 @@ from sqlalchemy.orm import Session
 
 from app import create_app
 from app.auth.permissions import COOKIE
+from app.audit.models import AuditLog
 from app.catalog.models import Camera, EdgeNode, Substation
 from app.db import load_models
 from app.monitoring.heartbeat import record_heartbeat
+from app.monitoring.watchdog import HEARTBEAT_TIMEOUT, mark_stale_nodes_offline
 from app.node_events.events import store_event
 from app.node_events.schemas import CameraStatus
 from app.users.models import User
@@ -58,10 +60,16 @@ class EquipmentRegistrationTest(unittest.TestCase):
         self.assertEqual(cache.publish.call_count, 1)
         south = client.post(station_url, json={"code": "ПС-2", "name": "Южная"})
         a, b = north.json["id"], south.json["id"]
+        now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
         with Session(engine) as session, session.begin():
-            session.add(EdgeNode(id=5, substation_id=a, name="Узел 5"))
-            session.add_all(Camera(substation_id=s, camera_id=1, name="Камера 1") for s in [a, b])
-        camera_url = f"{station_url}/{a}/cameras/1"
+            session.add_all([
+                EdgeNode(id=5, substation_id=a, name="Узел 5", status="online",
+                         last_heartbeat_at=now - HEARTBEAT_TIMEOUT - timedelta(seconds=1)),
+                EdgeNode(id=6, substation_id=b, name="Узел 6", status="online",
+                         last_heartbeat_at=now - HEARTBEAT_TIMEOUT + timedelta(seconds=1)),
+            ])
+            session.add_all(Camera(node_id=node_id, camera_id=1, name="Камера 1") for node_id in [5, 6])
+        camera_url = f"{prefix}/nodes/5/cameras/1"
         node_url = prefix + "/nodes/5"
         self.assertEqual(client.patch(camera_url, json={"node_id": 5, "name": "Ворота"}).status_code, 400)
         self.assertEqual(client.patch(camera_url, json={"name": "Ворота"}).status_code, 200)
@@ -69,9 +77,20 @@ class EquipmentRegistrationTest(unittest.TestCase):
         cache.get.return_value = "1"
         for url in (camera_url, node_url):
             self.assertEqual(client.patch(url, json={"name": "Чужая правка"}).status_code, 403)
+        with Session(engine) as session:
+            audit_count = session.scalar(select(func.count()).select_from(AuditLog))
+        with Session(engine) as session, session.begin():
+            self.assertEqual(
+                mark_stale_nodes_offline(session, now=now),
+                {a},
+            )
+        with Session(engine) as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(AuditLog)), audit_count)
+        cache.get.return_value = "2"
         items = client.get(prefix + "/equipment").json["items"]
         self.assertEqual([item["cameras"][0]["name"] for item in items], ["Ворота", "Камера 1"])
         self.assertEqual(items[0]["nodes"][0]["name"], "Северный узел")
+        self.assertEqual([item["nodes"][0]["status"] for item in items], ["offline", "online"])
 
     def test_first_status_and_heartbeat_race_with_status_replay(self):
         load_models()
@@ -84,8 +103,8 @@ class EquipmentRegistrationTest(unittest.TestCase):
 
         first = datetime.now(UTC)
         latest = first + timedelta(seconds=5)
-        early = CameraStatus(uuid4(), 15, 1, first, False, 1)
-        late = CameraStatus(uuid4(), 15, 1, latest, True, 1)
+        early = CameraStatus(uuid4(), 1, 1, first, False)
+        late = CameraStatus(uuid4(), 1, 1, latest, True)
         barrier = Barrier(5)
 
         def deliver(event):
@@ -94,7 +113,7 @@ class EquipmentRegistrationTest(unittest.TestCase):
                 if isinstance(event, CameraStatus):
                     store_event(session, event)
                 else:
-                    record_heartbeat(session, 1, event, 15)
+                    record_heartbeat(session, 1, event)
 
         with ThreadPoolExecutor(max_workers=5) as pool:
             list(pool.map(deliver, [early, late, late, latest, first]))
@@ -103,9 +122,9 @@ class EquipmentRegistrationTest(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count()).select_from(Camera)), 1)
             self.assertEqual(session.scalar(select(func.count()).select_from(EdgeNode)), 1)
             node = session.get(EdgeNode, 1)
-            camera = session.get(Camera, (15, 1))
+            camera = session.get(Camera, (1, 1))
             self.assertEqual((node.status, node.last_heartbeat_at), ("online", latest))
-            self.assertEqual((camera.node_id, camera.status, camera.status_at), (1, "online", latest))
+            self.assertEqual((camera.node_id, camera.is_active, camera.status_at), (1, True, latest))
             local = EdgeNode(substation_id=15, name="Настроенный вручную")
             session.add(local)
             session.flush()

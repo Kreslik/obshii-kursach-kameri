@@ -8,7 +8,8 @@ export function alertCard(alert) {
   const number = element("strong", "alert-number", "Тревога №" + alert.id);
   const site = element("span", "alert-location");
   site.append(element("strong", "", alert.substation_name),
-    element("span", "monitor-secondary", "Камера " + alert.camera_id + " · " + alert.camera_name));
+    element("span", "monitor-secondary",
+      "Узел " + alert.node_id + " · камера " + alert.camera_id + " · " + alert.camera_name));
   const when = element("span", "alert-time");
   when.append(element("small", "monitor-secondary", "Время обнаружения"), timestamp(alert.detected_at));
   row.append(number, statusBadge(alert.status), site, when);
@@ -16,9 +17,7 @@ export function alertCard(alert) {
   const metadata = element("dl", "alert-metadata");
   for (const [label, value] of [
     ["Время обнаружения", timestamp(alert.detected_at)],
-    ["Время создания тревоги в центре", timestamp(alert.created_at)],
-    ["Связанная детекция", "№" + alert.detection_id],
-    ["UUID события", alert.event_uuid],
+    ["UUID детекции", alert.detection_id],
   ]) {
     const pair = element("div");
     const definition = element("dd");

@@ -73,8 +73,10 @@
   border-radius: .35rem; background: #edf1f2; color: #41555a; font-size: .76rem; font-weight: 600;
 }
 .status-badge[data-status="new"] { color: #952d29; background: #fff0ed; }
-.status-badge[data-status="online"] { color: #27634c; background: #e9f5ed; }
-.status-badge[data-status="offline"] { color: #85501e; background: #fff2e1; }
+.status-badge[data-status="node_online"],
+.status-badge[data-status="camera_active"] { color: #27634c; background: #e9f5ed; }
+.status-badge[data-status="node_offline"] { color: #85501e; background: #fff2e1; }
+.status-badge[data-status="camera_inactive"] { color: #41555a; background: #edf1f2; }
 .alert-metadata {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1.25rem;
   margin: 0; padding: .9rem 1.25rem 1.1rem 2.1rem; border-top: 1px dashed var(--rule);
@@ -116,11 +118,13 @@
   cursor: pointer;
 }
 .camera-disclosure-summary:focus-visible { outline: 3px solid #378b87; outline-offset: 3px; border-radius: .2rem; }
+.camera-disclosure-summary-disabled { color: #748183; cursor: default; }
 .station-equipment-disclosure { padding: .1rem 0 .35rem; }
 .node-camera-disclosure { flex-basis: 100%; padding: .15rem 0 .25rem 1rem; border-inline-start: 2px solid #c4d7d5; }
+.node-camera-disclosure-locked { opacity: .8; }
 .camera-change { display: inline-flex; align-items: center; min-width: 1.5rem; justify-content: center; padding: .1rem .35rem; border-radius: 999px; font-size: .76rem; font-weight: 700; font-variant-numeric: tabular-nums; }
-.camera-change-offline { color: #fff; background: #b43b35; }
-.camera-change-online { color: #fff; background: #287a51; }
+.camera-change-inactive { color: #fff; background: #8a5650; }
+.camera-change-active { color: #fff; background: #287a51; }
 .station-equipment-list { margin-top: .25rem !important; }
 .equipment-edit {
   margin-inline-start: .5rem; padding: .25rem 0; text-align: start; font-size: .78rem; background: none;

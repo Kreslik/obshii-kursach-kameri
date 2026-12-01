@@ -51,11 +51,17 @@ class DatabaseTest(unittest.TestCase):
             self.assertEqual(inspector.get_pk_constraint("alerts")["constrained_columns"], ["id"])
             unique_keys = [key["column_names"] for key in inspector.get_unique_constraints("alerts")]
             self.assertIn(["detection_id"], unique_keys)
-            self.assertEqual(inspector.get_pk_constraint("cameras")["constrained_columns"], ["substation_id", "camera_id"])
+            self.assertEqual(inspector.get_pk_constraint("cameras")["constrained_columns"], ["node_id", "camera_id"])
+            audit_columns = {column["name"] for column in inspector.get_columns("audit_log")}
+            self.assertNotIn("ip_address", audit_columns)
+            self.assertTrue({"user_id", "action", "entity_type", "entity_id", "created_at"} <= audit_columns)
             alert_columns = {column["name"] for column in inspector.get_columns("alerts")}
             self.assertNotIn("received_at", alert_columns)
-            self.assertIn("created_at", alert_columns)
-            self.assertIn("substation_id", alert_columns)
+            self.assertNotIn("created_at", alert_columns)
+            self.assertNotIn("substation_id", alert_columns)
+            self.assertEqual(inspect(engine).get_columns("detections")[0]["type"].__class__.__name__, "UUID")
+            self.assertEqual({column["name"] for column in inspector.get_columns("camera_log")},
+                             {"id", "node_id", "camera_id", "time", "is_active"})
             self.assertIn("received_at", {column["name"] for column in inspector.get_columns("detections")})
 
             runner = app.test_cli_runner()
@@ -65,32 +71,27 @@ class DatabaseTest(unittest.TestCase):
             with app.app_context():
                 session = get_session()
                 camera = session.scalars(select(Camera)).one()
-                self.assertEqual(camera.substation.code, "DEMO-PS-01")
-                self.assertEqual(camera.node.substation_id, camera.substation_id)
+                self.assertEqual(camera.node.substation.code, "DEMO-PS-01")
                 request = session.scalars(select(AccessRequest)).one()
-                self.assertEqual(request.substation_id, camera.substation_id)
+                self.assertEqual(request.substation_id, camera.node.substation_id)
                 self.assertEqual(request.status, "active")
                 self.assertEqual(request.valid_from, datetime(2026, 11, 23, 9, tzinfo=timezone.utc))
                 self.assertEqual(request.valid_to, datetime(2026, 11, 23, 12, tzinfo=timezone.utc))
-                station_id, camera_id = camera.substation_id, camera.camera_id
+                node_id, camera_id = camera.node_id, camera.camera_id
                 for table in ("substations", "edge_nodes", "users", "request_types"):
                     self.assertEqual(session.scalar(select(func.count()).select_from(Base.metadata.tables[table])), 1)
 
                 detection_time = datetime(2026, 11, 23, 8, tzinfo=timezone.utc)
                 detection = Detection(
-                    event_uuid=uuid4(), substation_id=station_id, camera_id=camera_id, detected_at=detection_time,
+                    id=uuid4(), node_id=node_id, camera_id=camera_id, detected_at=detection_time,
                     received_at=detection_time, person_count=1, confidence=0.9, file="test/frame.jpg",
                 )
                 session.add(detection)
                 session.flush()
-                alert_created_at = datetime(2026, 11, 23, 8, 0, 1, tzinfo=timezone.utc)
-                session.add(Alert(
-                    detection_id=detection.id, substation_id=camera.substation_id,
-                    node_id=camera.node_id, created_at=alert_created_at,
-                ))
+                session.add(Alert(detection_id=detection.id))
                 session.commit()
 
-            result = runner.invoke(args=["show-camera", str(station_id), str(camera_id)])
+            result = runner.invoke(args=["show-camera", str(node_id), str(camera_id)])
             self.assertEqual(result.exit_code, 0, (result.output, result.exception))
             self.assertIn("demo-camera-01", result.output)
             self.assertIn("DEMO-PS-01", result.output)

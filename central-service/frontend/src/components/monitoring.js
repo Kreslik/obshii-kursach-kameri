@@ -18,7 +18,9 @@ export function timestamp(value) {
 
 const labels = {
   new: "Новая", confirmed: "Подтверждена", false_positive: "Ложная",
-  linked: "Связана с заявкой", online: "В сети", offline: "Нет связи",
+  linked: "Связана с заявкой",
+  camera_active: "Камера активна", camera_inactive: "Камера неактивна",
+  node_online: "Связь с узлом: есть", node_offline: "Связь с узлом: нет",
 };
 
 export function statusBadge(status) {
