@@ -33,6 +33,7 @@ nav a, .account button {
   text-decoration: none; font-size: .85rem;
 }
 nav a:hover, nav a[aria-current] { background: #305356; color: white; }
+nav a[aria-current="page"] { text-decoration: underline; text-underline-offset: .3em; text-decoration-thickness: 2px; }
 .account { margin-inline-start: auto; color: #d1e1df; font-size: .85rem; }
 .account button { background: transparent; border: 1px solid #6e8a89; }
 .workspace { max-width: 108rem; margin: 0 auto; padding: clamp(1rem, 3vw, 3rem) clamp(1rem, 3.5vw, 4rem); }

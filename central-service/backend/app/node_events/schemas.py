@@ -48,7 +48,7 @@ class CameraDetection:
     people_count: int
     confidence: float
     is_alert: bool
-    file: str
+    file: str | None
 
 
 LEGACY_EVENT_FIELDS = {
@@ -196,10 +196,12 @@ def _decode_event(
     if type(confidence) not in (float, int) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
         raise InvalidEvent("confidence: expected a finite number from 0 to 1")
     file = data.get("file")
-    if not isinstance(file, str) or not file.strip() or "\x00" in file:
-        raise InvalidEvent("file: expected a non-empty UTF-8 object key")
+    if "file" not in data or (file is not None and
+                              (not isinstance(file, str) or not file.strip() or "\x00" in file)):
+        raise InvalidEvent("file: expected null or a non-empty UTF-8 object key")
     try:
-        file.encode("utf-8")
+        if file is not None:
+            file.encode("utf-8")
     except UnicodeEncodeError:
         raise InvalidEvent("file: invalid Unicode") from None
     return CameraDetection(

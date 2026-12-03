@@ -1,9 +1,10 @@
 import { recordTable } from "./recordTable.js";
 import { element, emptyState, timestamp } from "./monitoring.js";
+import { attachDetectionFrame } from "./alertFrame.js";
 
 export function detectionTable(detections) {
   if (!detections.length) return emptyState("Детекций нет.");
-  const table = recordTable(["Время обнаружения", "Подстанция", "Узел", "Камера", "Результат обработки"]);
+  const table = recordTable(["Время обнаружения", "Подстанция", "Узел", "Камера", "Результат обработки", "Снимок"]);
   table.setAttribute("aria-labelledby", "detections-heading");
   const region = element("div", "monitor-table-scroll");
   region.tabIndex = 0;
@@ -23,6 +24,19 @@ export function detectionTable(detections) {
       result.textContent = "Заявка №" + item.matched_request_id;
     } else {
       result.textContent = "Без тревоги";
+    }
+    const photo = row.insertCell();
+    if (item.alert_id != null) {
+      photo.textContent = "В карточке тревоги";
+      photo.className = "monitor-secondary";
+    } else if (!item.has_frame) {
+      photo.textContent = "Снимок не указан";
+      photo.className = "monitor-secondary";
+    } else {
+      const disclosure = element("details", "detection-frame");
+      disclosure.append(element("summary", "detection-frame-summary", "Открыть снимок"),
+        attachDetectionFrame(disclosure, item));
+      photo.append(disclosure);
     }
   }
   region.append(table);

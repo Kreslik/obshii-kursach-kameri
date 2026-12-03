@@ -51,6 +51,13 @@ def register_commands(app: Flask) -> None:
         """Создать администратора справочников на локальном стенде."""
         create_operator(login, password, "admin")
 
+    @app.cli.command("create-auditor")
+    @click.argument("login")
+    @click.password_option()
+    def create_auditor(login: str, password: str) -> None:
+        """Создать аудитора локального стенда."""
+        create_operator(login, password, "auditor")
+
     @app.cli.command("seed-demo")
     def seed_demo() -> None:
         """Создать подстанцию, узел, камеру и активную заявку для демонстрации."""

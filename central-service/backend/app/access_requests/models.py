@@ -32,7 +32,7 @@ class AccessRequest(Base):
     valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     valid_to: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(
-        Enum("pending", "active", "closed", "rejected", name="request_status"),
+        Enum("awaiting_approval", "pending", "active", "closed", "rejected", name="request_status"),
         server_default="pending",
     )
     admin_comment: Mapped[str | None] = mapped_column(Text)

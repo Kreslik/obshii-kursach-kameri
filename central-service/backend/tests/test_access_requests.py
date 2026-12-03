@@ -73,6 +73,29 @@ class AccessRequestsTest(unittest.TestCase):
             "valid_to": end.isoformat(),
         }
 
+    def test_operator_approval_and_expiry(self):
+        now = datetime.now(timezone.utc)
+        created = self.client.post("/api/v1/requests", json=self.payload(now - timedelta(minutes=1), now + timedelta(hours=1)))
+        self.assertEqual(created.get_json()["status"], "awaiting_approval")
+        request_id = created.get_json()["id"]
+        self.assertEqual(self.client.post(f"/api/v1/requests/{request_id}/approve").status_code, 403)
+        self.assertEqual(self.client.post(f"/api/v1/requests/{request_id}/activate").status_code, 403)
+        with Session(self.engine) as session, session.begin():
+            advance_due_requests(session, now)
+        with Session(self.engine) as session:
+            self.assertEqual(session.get(AccessRequest, request_id).status, "awaiting_approval")
+        self.as_user(self.admin_id)
+        approved = self.client.post(f"/api/v1/requests/{request_id}/approve")
+        self.assertEqual(approved.get_json()["status"], "active")
+        with Session(self.engine) as session:
+            audit = session.scalar(select(AuditLog).where(AuditLog.entity_id == request_id, AuditLog.action == "access_request.approved"))
+            self.assertEqual(audit.user_id, self.admin_id)
+        self.as_user(self.dispatcher_id)
+        expired = self.client.post("/api/v1/requests", json=self.payload(now - timedelta(hours=2), now - timedelta(hours=1))).get_json()["id"]
+        self.as_user(self.admin_id)
+        self.assertEqual(self.client.post(f"/api/v1/requests/{expired}/approve").status_code, 409)
+        self.assertEqual(self.client.post(f"/api/v1/requests/{expired}/reject").get_json()["status"], "rejected")
+
     def test_create_status_actions_audit_and_soft_delete_permissions(self):
         types = self.client.get("/api/v1/catalog/request-types")
         self.assertEqual(types.status_code, 200)
@@ -83,7 +106,7 @@ class AccessRequestsTest(unittest.TestCase):
         item = created.get_json()
         self.assertEqual(item["created_by"], self.dispatcher_id)
         self.assertEqual(item["creator_name"], "Диспетчер")
-        self.assertEqual(item["status"], "pending")
+        self.assertEqual(item["status"], "awaiting_approval")
         request_id = item["id"]
         detail = self.client.get(f"/api/v1/requests/{request_id}")
         self.assertEqual(detail.status_code, 200)
@@ -97,14 +120,7 @@ class AccessRequestsTest(unittest.TestCase):
         ))
         self.assertEqual(invalid.status_code, 400)
 
-        activated = self.client.post(f"/api/v1/requests/{request_id}/activate", json={})
-        self.assertEqual(activated.status_code, 200)
-        self.assertEqual(activated.get_json()["status"], "active")
-        closed = self.client.post(f"/api/v1/requests/{request_id}/close", json={})
-        self.assertEqual(closed.status_code, 200)
-        self.assertEqual(closed.get_json()["status"], "closed")
-        conflict = self.client.post(f"/api/v1/requests/{request_id}/activate", json={})
-        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(self.client.post(f"/api/v1/requests/{request_id}/activate", json={}).status_code, 403)
         denied = self.client.delete(f"/api/v1/requests/{request_id}")
         self.assertEqual(denied.status_code, 403)
 
@@ -113,6 +129,8 @@ class AccessRequestsTest(unittest.TestCase):
         pending_id = pending.get_json()["id"]
 
         self.as_user(self.admin_id)
+        approved = self.client.post(f"/api/v1/requests/{request_id}/approve", json={})
+        self.assertEqual(approved.get_json()["status"], "pending")
         rejected = self.client.post(f"/api/v1/requests/{pending_id}/reject", json={})
         self.assertEqual(rejected.status_code, 200)
         self.assertEqual(rejected.get_json()["status"], "rejected")
@@ -132,12 +150,10 @@ class AccessRequestsTest(unittest.TestCase):
             )).all()
             actions = [audit.action for audit in audits]
             self.assertEqual(actions, [
-                "access_request.created", "access_request.activate", "access_request.close",
-                "access_request.updated", "access_request.deleted",
+                "access_request.created", "access_request.approved", "access_request.updated", "access_request.deleted",
             ])
             status_audit = audits[1].details
-            self.assertEqual((status_audit["previous_status"], status_audit["new_status"]), ("pending", "active"))
-            self.assertEqual(audits[2].details["previous_status"], "active")
+            self.assertEqual((status_audit["previous_status"], status_audit["new_status"]), ("awaiting_approval", "pending"))
             self.assertEqual(session.get(AccessRequest, pending_id).status, "rejected")
 
     def test_creation_inside_period_is_active_and_timezone_is_required(self):
@@ -145,7 +161,7 @@ class AccessRequestsTest(unittest.TestCase):
         body = self.payload(now - timedelta(minutes=1), now + timedelta(minutes=1))
         created = self.client.post("/api/v1/requests", json=body)
         self.assertEqual(created.status_code, 201, created.get_json())
-        self.assertEqual(created.get_json()["status"], "active")
+        self.assertEqual(created.get_json()["status"], "awaiting_approval")
         no_timezone = body | {"valid_from": "2026-12-01T10:00:00"}
         rejected = self.client.post("/api/v1/requests", json=no_timezone)
         self.assertEqual(rejected.status_code, 400)
@@ -160,10 +176,10 @@ class AccessRequestsTest(unittest.TestCase):
         def activate():
             client = self.app.test_client()
             token = uuid4().hex
-            self.redis.values[session_key(token)] = str(self.dispatcher_id)
+            self.redis.values[session_key(token)] = str(self.admin_id)
             client.set_cookie(COOKIE, token)
             barrier.wait(timeout=10)
-            response = client.post(f"/api/v1/requests/{request_id}/activate", json={})
+            response = client.post(f"/api/v1/requests/{request_id}/approve", json={})
             return response.status_code
 
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -171,10 +187,10 @@ class AccessRequestsTest(unittest.TestCase):
         self.assertCountEqual(results, [200, 409])
         with Session(self.engine) as session:
             item = session.get(AccessRequest, request_id)
-            self.assertEqual(item.status, "active")
+            self.assertEqual(item.status, "pending")
             audits = session.scalars(select(AuditLog).where(
                 AuditLog.entity_id == request_id,
-                AuditLog.action == "access_request.activate",
+                AuditLog.action == "access_request.approved",
             )).all()
             self.assertEqual(len(audits), 1)
 

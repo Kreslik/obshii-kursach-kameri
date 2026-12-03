@@ -163,7 +163,7 @@ def list_requests():
     )
     status = request.args.get("status")
     if status is not None:
-        if status not in ("pending", "active", "closed", "rejected"):
+        if status not in ("awaiting_approval", "pending", "active", "closed", "rejected"):
             return {"error": "Неизвестный статус заявки"}, 400
         query = query.where(AccessRequest.status == status)
 
@@ -209,7 +209,9 @@ def create_request():
     if request_type is None:
         return {"field": "type_id", "error": "Тип заявки не найден."}, 400
     now = datetime.now(timezone.utc)
-    if now > fields["valid_to"]:
+    if g.operator.role == "dispatcher":
+        status = "awaiting_approval"
+    elif now > fields["valid_to"]:
         status = "closed"
     elif now >= fields["valid_from"]:
         status = "active"
@@ -218,8 +220,15 @@ def create_request():
     item = AccessRequest(**fields, created_by=g.operator.id, status=status)
     session.add(item)
     session.flush()
+    values = request_values(item)
     add_audit(session, item, "created", g.operator.id,
-              {"values": request_values(item)})
+              {
+                  "values": values,
+                  "changes": {
+                      name: {"before": None, "after": value}
+                      for name, value in values.items()
+                  },
+              })
     failed = commit_mutation(session)
     if failed:
         return failed
@@ -238,20 +247,35 @@ def get_request(request_id):
 
 @bp.post("/<int:request_id>/<action>")
 def change_status(request_id, action):
-    if action not in ("activate", "close", "reject"):
+    if action not in ("approve", "activate", "close", "reject"):
         return {"error": "Действие не найдено."}, 404
+    if action in ("approve", "activate", "reject") and g.operator.role != "admin":
+        return {"error": "Подтверждать и отклонять заявки может только администратор."}, 403
     session = get_session()
     item = find_request(session, request_id, lock=True)
     if item is None:
         return {"error": "Заявка не найдена."}, 404
     now = datetime.now(timezone.utc)
     advanced = advance_request(session, item, now)
+    if action == "approve":
+        if item.status != "awaiting_approval" or now > item.valid_to:
+            session.rollback()
+            return {"error": "Заявка уже рассмотрена или срок её действия истёк."}, 409
+        new_status = "active" if now >= item.valid_from else "pending"
+        transition(session, item, new_status, action="approved", user_id=g.operator.id)
+        failed = commit_mutation(session)
+        if failed:
+            return failed
+        return serialize_request(find_request(session, request_id))
     transitions = {
         "activate": (("pending",), "active"),
         "close": (("active",), "closed"),
-        "reject": (("pending",), "rejected"),
+        "reject": (("awaiting_approval",), "rejected"),
     }
     allowed_statuses, new_status = transitions[action]
+    if action == "activate" and (now < item.valid_from or now > item.valid_to):
+        session.rollback()
+        return {"error": "Активация возможна только в пределах срока заявки."}, 409
     if item.status not in allowed_statuses:
         current = serialize_request(item)
         if advanced:
@@ -291,14 +315,35 @@ def update_request(request_id):
     new_end = fields.get("valid_to", item.valid_to)
     if new_end <= new_start:
         return mutation_error(session, "Окончание должно быть позже начала.")
-    before = request_values(item)
-    for name, value in fields.items():
-        setattr(item, name, value)
-    item.updated_at = datetime.now(timezone.utc)
     now = datetime.now(timezone.utc)
+    advanced_before_edit = advance_request(session, item, now)
+    before = request_values(item)
+    changes = {}
+    for name, value in fields.items():
+        previous = getattr(item, name)
+        if previous != value:
+            after = value.isoformat() if isinstance(value, datetime) else value
+            changes[name] = {"before": before[name], "after": after}
+
+    if not changes:
+        if advanced_before_edit:
+            failed = commit_mutation(session)
+            if failed:
+                return failed
+            return serialize_request(find_request(session, request_id))
+        current = serialize_request(item)
+        session.rollback()
+        return current
+
+    for name in changes:
+        setattr(item, name, fields[name])
+    item.updated_at = now
+    add_audit(session, item, "updated", g.operator.id, {
+        "before": before,
+        "after": request_values(item),
+        "changes": changes,
+    })
     advance_request(session, item, now)
-    add_audit(session, item, "updated", g.operator.id,
-              {"before": before, "after": request_values(item)})
     failed = commit_mutation(session)
     if failed:
         return failed
@@ -317,7 +362,9 @@ def delete_request(request_id):
     item.deleted_at = datetime.now(timezone.utc)
     item.updated_at = item.deleted_at
     add_audit(session, item, "deleted", g.operator.id, {
-        "before": before, "deleted_at": item.deleted_at.isoformat(),
+        "before": before,
+        "deleted_at": item.deleted_at.isoformat(),
+        "changes": {"deleted_at": {"before": None, "after": item.deleted_at.isoformat()}},
     })
     failed = commit_mutation(session)
     if failed:

@@ -336,14 +336,17 @@ function requestsPage(operator) {
     detailLine(detailsPanel, "Служебный комментарий", item.admin_comment || "Нет");
 
     const controls = element("div", "request-detail-actions");
-    if (["dispatcher", "admin"].includes(operator.role) && status === "pending") {
+    if (operator.role === "admin" && status === "awaiting_approval") {
+      controls.append(action("Подтвердить", () => changeStatus(item.id, "approve")));
+      controls.append(action("Отклонить", () => changeStatus(item.id, "reject")));
+    }
+    if (operator.role === "admin" && status === "pending" && Date.now() >= Date.parse(item.valid_from)) {
       controls.append(action("Активировать сейчас", () => changeStatus(item.id, "activate")));
     }
     if (["dispatcher", "admin"].includes(operator.role) && status === "active") {
       controls.append(action("Закрыть", () => changeStatus(item.id, "close")));
     }
     if (operator.role === "admin") {
-      if (status === "pending") controls.append(action("Отклонить", () => changeStatus(item.id, "reject")));
       controls.append(action("Редактировать", () => openEditor(item)));
       controls.append(action("Удалить", () => deleteRequest(item.id)));
     }
@@ -418,6 +421,9 @@ function requestsPage(operator) {
     const hint = element("p", "monitor-secondary", "Время вводится по Москве (UTC+03:00). Период включает указанные начало и окончание.");
     hint.id = "request-form-hint";
     editorForm.append(hint);
+    if (!item) editorForm.append(element("p", "monitor-secondary", operator.role === "admin"
+      ? "Заявка будет активна в пределах указанного срока."
+      : "Заявка начнёт действовать после подтверждения администратором и начала срока."));
     const formError = element("p", "form-error");
     formError.id = "request-form-error";
     formError.setAttribute("role", "status");

@@ -13,7 +13,7 @@ from ..users.models import User
 
 COOKIE = "__Host-center_session"
 LIFETIME = 8 * 60 * 60
-ROLES = ("dispatcher", "admin")
+ROLES = ("dispatcher", "admin", "auditor")
 
 
 def session_key(token):
@@ -43,11 +43,18 @@ def init_permissions(app):
         if request.path == "/ws/alerts":
             if request.headers.get("Origin") != "https://" + request.host:
                 return {"error": "Недопустимый источник подключения"}, 403
-        elif request.blueprint not in ("access_requests", "alerts", "catalog", "detections") and request.endpoint != "auth.session_info":
+        elif not (request.path.startswith(("/api/v1/audit", "/api/v1/reports", "/api/v1/users"))
+                  or request.blueprint in ("access_requests", "alerts", "catalog", "detections")
+                  or request.endpoint == "auth.session_info"):
             return None
         g.operator = current_operator()
         if g.operator is None:
             return {"error": "Требуется вход"}, 401
+        if request.endpoint == "auth.session_info":
+            return None
+        is_audit_area = request.path.startswith(("/api/v1/audit", "/api/v1/reports"))
+        if (g.operator.role == "auditor") != is_audit_area:
+            return {"error": "Доступ к этому разделу запрещён"}, 403
 
     @app.after_request
     def no_cached_data(response):

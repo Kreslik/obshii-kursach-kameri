@@ -1,6 +1,7 @@
 import { element } from "./monitoring.js";
 
 export const requestStatuses = {
+  awaiting_approval: "Ожидает подтверждения",
   pending: "Запланирована",
   active: "Активна",
   closed: "Закрыта",

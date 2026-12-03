@@ -17,6 +17,17 @@ class StorageUnavailable(Exception):
     """Хранилище не смогло записать или проверить снимок."""
 
 
+class FrameNotFound(Exception):
+    """Объект ещё не загружен или отсутствует."""
+
+
+class InvalidFrame(Exception):
+    """Объект не является поддерживаемым изображением или слишком велик."""
+
+
+MAX_FRAME_BYTES = 20 * 1024 * 1024
+
+
 @contextmanager
 def _storage():
     config = current_app.config
@@ -68,6 +79,31 @@ def frame_matches(key: str, data: bytes) -> bool:
     """Сравнивает переданные байты с сохранённым кадром по тому же ключу."""
     with _storage() as (client, bucket):
         return _matches(client, bucket, key, sha256(data).hexdigest())
+
+
+def read_frame(key: str) -> tuple[bytes, str]:
+    """Прочитать только объект из настроенного бакета; не доверять его MIME-метаданным."""
+    with _storage() as (client, bucket):
+        try:
+            response = client.get_object(Bucket=bucket, Key=key)
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            if code in ("NoSuchKey", "NotFound", "404"):
+                raise FrameNotFound from error
+            raise
+        with closing(response["Body"]) as body:
+            if response.get("ContentLength", 0) > MAX_FRAME_BYTES:
+                raise InvalidFrame
+            data = body.read(MAX_FRAME_BYTES + 1)
+        if len(data) > MAX_FRAME_BYTES:
+            raise InvalidFrame
+        if data.startswith(b"\xff\xd8\xff"):
+            return data, "image/jpeg"
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return data, "image/png"
+        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            return data, "image/webp"
+        raise InvalidFrame
 
 
 def _create_bucket(client, bucket: str) -> None:

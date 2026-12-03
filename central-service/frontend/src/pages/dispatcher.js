@@ -1,5 +1,6 @@
 import { request } from "../api/http.js";
 import { alertFeed } from "../components/alertFeed.js";
+import { alertCard } from "../components/alertCard.js";
 import { cameraGrid } from "../components/cameraGrid.js";
 import { detectionTable } from "../components/detectionTable.js";
 import { openEquipmentForm, openNodeForm } from "../components/equipmentForm.js";
@@ -41,24 +42,11 @@ function pager(title, onChange) {
   } };
 }
 
-function listUrl(resource, station, page) {
+function listUrl(resource, station, page, filters = {}) {
   const search = new URLSearchParams({ page, per_page: 10 });
   if (station) search.set("substation_id", station);
+  for (const [key, value] of Object.entries(filters)) if (value) search.set(key, value);
   return resource + "?" + search;
-}
-
-function updateAlerts(container, items) {
-  const openIds = new Set(Array.from(container.querySelectorAll("details[open]"), row => row.dataset.alertId));
-  const focusedId = container.contains(document.activeElement)
-    ? document.activeElement.closest("details")?.dataset.alertId : null;
-  const feed = alertFeed(items);
-  let restoreFocus;
-  for (const row of feed.querySelectorAll("details")) {
-    row.open = openIds.has(row.dataset.alertId);
-    if (row.dataset.alertId === focusedId) restoreFocus = row.querySelector("summary");
-  }
-  container.replaceChildren(feed);
-  restoreFocus?.focus({ preventScroll: true });
 }
 
 function dashboard(operator) {
@@ -85,6 +73,37 @@ function dashboard(operator) {
   feedback.append(message, retry);
 
   const alerts = panel("alerts", "Лента тревог");
+  const search = element("search", "alert-filter-region");
+  const filterForm = element("form", "request-filters alert-filters");
+  filterForm.setAttribute("aria-label", "Фильтры тревог");
+  const controls = {};
+  function field(name, title, type) {
+    const wrap = element("label", "", title);
+    const control = element(type === "select" ? "select" : "input");
+    if (type !== "select") control.type = type;
+    control.name = name;
+    wrap.append(control);
+    filterForm.append(wrap);
+    controls[name] = control;
+    return control;
+  }
+  const query = field("q", "Поиск: номер тревоги, UUID, подстанция, камера", "search");
+  query.maxLength = 200;
+  const camera = field("camera", "Камера (узел и номер)", "select");
+  camera.add(new Option("Все камеры", ""));
+  const alertStatus = field("status", "Статус тревоги", "select");
+  for (const [value, title] of [["", "Все статусы"], ["new", "Новая"], ["confirmed", "Подтверждена"],
+    ["false_positive", "Ложная"], ["linked", "Связана с заявкой"]]) alertStatus.add(new Option(title, value));
+  field("date_from", "Обнаружена с (МСК)", "date");
+  field("date_to", "Обнаружена по (МСК)", "date");
+  const apply = element("button", "primary alert-filter-apply", "Применить");
+  apply.type = "submit";
+  filterForm.append(apply);
+  search.append(filterForm);
+  alerts.section.insertBefore(search, alerts.body);
+  const decisionNotice = element("p", "monitor-message");
+  decisionNotice.setAttribute("role", "status");
+  alerts.section.insertBefore(decisionNotice, alerts.body);
   const equipment = panel("equipment", "Оборудование");
   const canEdit = operator?.role === "admin";
   const lifetime = new AbortController();
@@ -101,7 +120,7 @@ function dashboard(operator) {
   const top = element("div", "monitor-grid");
   top.append(alerts.section, equipment.section);
   view.append(toolbar, feedback, top, detections.section);
-  let displayed = { station: "", alerts: 1, detections: 1 };
+  let displayed = { station: "", alerts: 1, detections: 1, filters: {} };
   let hasSnapshot = false;
   let failedSelection;
   let loadingSelection;
@@ -120,6 +139,41 @@ function dashboard(operator) {
   let stopStream;
   let disposed = false;
   let alertIds = new Set();
+  let pinnedAlert = null;
+
+  function onDecision(alert, text) {
+    pinnedAlert = alert;
+    decisionNotice.textContent = text;
+    load({ ...displayed }, true);
+  }
+
+  function updateAlerts(items, openSnapshots = []) {
+    const previousCards = Array.from(alerts.body.querySelectorAll("details.alert-card"));
+    const old = new Map(Array.from(alerts.body.querySelectorAll("details[open]"), row => [row.dataset.alertId, row]));
+    const feed = alertFeed(items, onDecision);
+    for (const row of feed.querySelectorAll("details")) {
+      const previous = old.get(row.dataset.alertId);
+      if (previous) {
+        row.open = true;
+        if (previous.dataset.snapshot === row.dataset.snapshot) row.replaceWith(previous);
+        old.delete(row.dataset.alertId);
+      }
+    }
+    // Keep an open card visible even when its status no longer matches the filter.
+    for (const [id, row] of old) {
+      const item = openSnapshots.find(snapshot => String(snapshot.id) === id)
+        ?? (pinnedAlert && String(pinnedAlert.id) === id ? pinnedAlert : null);
+      if (item) {
+        const updated = alertCard(item, onDecision);
+        updated.open = true;
+        feed.prepend(element("p", "monitor-secondary", "Открытая карточка вне текущей выборки"), updated);
+      } else feed.prepend(row);
+    }
+    for (const previous of previousCards) {
+      if (!feed.contains(previous)) previous.disposeFrame?.();
+    }
+    alerts.body.replaceChildren(feed);
+  }
 
   function showEquipment(stationId) {
     const key = JSON.stringify(stations.map(({id, name}) => [id, name]));
@@ -129,6 +183,11 @@ function dashboard(operator) {
       catalogKey = key;
     }
     select.value = stationId;
+    const selectedCamera = camera.value;
+    camera.replaceChildren(new Option("Все камеры", ""), ...stations.flatMap(station =>
+      station.cameras.map(item => new Option(station.name + " · узел " + item.node_id + " · камера " + item.camera_id + " · " + item.name,
+        item.node_id + ":" + item.camera_id))));
+    camera.value = selectedCamera;
     const visible = stations.filter(station => !stationId || String(station.id) === stationId);
     const nextKey = JSON.stringify(visible);
     if (nextKey === equipmentKey) return;
@@ -169,13 +228,15 @@ function dashboard(operator) {
       // The committed POST identifies the new station even if the next GET is delayed.
       const id = String(result.id);
       if (!stations.some(item => item.id === result.id)) stations.push({ ...result, nodes: [], cameras: [] });
-      displayed = { station: id, alerts: 1, detections: 1 };
+      displayed = { ...displayed, station: id, alerts: 1, detections: 1 };
       showEquipment(id);
       equipmentNotice.textContent = "Подстанция «" + result.name + "» создана. Создайте на ней узел и используйте его node_id в сообщениях Kafka.";
       // The previous rows and timestamp describe a different filter.
       hasSnapshot = false;
       alertIds.clear();
       fetchedAt.replaceChildren();
+      for (const card of alerts.body.querySelectorAll("details.alert-card")) card.disposeFrame?.();
+      for (const disclosure of detections.body.querySelectorAll("details.detection-frame")) disclosure.disposeFrame?.();
       alerts.body.replaceChildren();
       detections.body.replaceChildren();
       alertPages.update({ page: 1, has_more: false });
@@ -194,9 +255,22 @@ function dashboard(operator) {
 
   select.addEventListener("change", () => {
     equipmentNotice.textContent = "";
-    const target = { station: select.value, alerts: 1, detections: 1 };
+    const target = { ...displayed, station: select.value, alerts: 1, detections: 1 };
     select.value = displayed.station;
     load(target);
+  });
+
+  filterForm.addEventListener("submit", event => {
+    event.preventDefault();
+    const [node_id, camera_id] = camera.value ? camera.value.split(":") : ["", ""];
+    if (controls.date_from.value && controls.date_to.value && controls.date_from.value > controls.date_to.value) {
+      decisionNotice.textContent = "Дата окончания раньше даты начала.";
+      controls.date_to.focus();
+      return;
+    }
+    decisionNotice.textContent = "";
+    load({ ...displayed, alerts: 1, filters: { q: query.value.trim(), status: alertStatus.value,
+      node_id, camera_id, date_from: controls.date_from.value, date_to: controls.date_to.value } });
   });
 
   function describe(selection) {
@@ -227,15 +301,20 @@ function dashboard(operator) {
     try {
       const [catalog, alertPage, detectionPage] = await Promise.all([
         json("catalog/equipment"),
-        json(listUrl("alerts", selection.station, selection.alerts)),
+        json(listUrl("alerts", selection.station, selection.alerts, selection.filters)),
         json(listUrl("detections", selection.station, selection.detections)),
       ]);
+      const visibleIds = new Set(alertPage.items.map(item => String(item.id)));
+      const missingOpen = Array.from(alerts.body.querySelectorAll("details[open]"))
+        .map(row => row.dataset.alertId).filter(id => !visibleIds.has(id));
+      const openSnapshots = await Promise.all(missingOpen.map(id => json("alerts/" + id)));
       if (controller.signal.aborted) return;
       stations = catalog.items;
       recordCameraStatusChanges(stations);
       showEquipment(selection.station);
-      updateAlerts(alerts.body, alertPage.items);
+      updateAlerts(alertPage.items, openSnapshots);
       alertIds = new Set(alertPage.items.map(alert => String(alert.id)));
+      for (const disclosure of detections.body.querySelectorAll("details.detection-frame")) disclosure.disposeFrame?.();
       detections.body.replaceChildren(detectionTable(detectionPage.items));
       alertPages.update(alertPage);
       detectionPages.update(detectionPage);
@@ -358,6 +437,8 @@ function dashboard(operator) {
     },
     dispose() {
       disposed = true;
+      for (const card of alerts.body.querySelectorAll("details.alert-card")) card.disposeFrame?.();
+      for (const disclosure of detections.body.querySelectorAll("details.detection-frame")) disclosure.disposeFrame?.();
       lifetime.abort();
       currentLoad?.abort();
       stopStream?.();

@@ -41,6 +41,7 @@ def transition(session: Session, item: AccessRequest, new_status: str, *, action
     add_audit(session, item, action, user_id, {
         "previous_status": previous_status,
         "new_status": new_status,
+        "changes": {"status": {"before": previous_status, "after": new_status}},
     })
 
 

@@ -108,6 +108,49 @@ class KafkaEventsTest(unittest.TestCase):
             "confidence": 0.97, "is_alert": True, "file": r"frames\камера 1.jpg",
         }
 
+    def test_replay_after_dispatcher_link(self):
+        from app import create_app
+        from app.auth.permissions import COOKIE, session_key
+
+        self.start_consumer()
+        event = self.detection()
+        self.publish(self.detections, "110:1", event)
+        self.await_commits()
+        instant = datetime.fromisoformat(event["detected_time"])
+        with Session(self.engine) as session, session.begin():
+            session.add_all([User(id=1, login="operator", full_name="Диспетчер",
+                                  role="dispatcher", password_hash="unused"),
+                             RequestType(id=1, name="Работы")])
+            session.flush()
+            request = AccessRequest(substation_id=10, type_id=1, created_by=1,
+                                    responsible="Бригада", people_count=1, status="active",
+                                    valid_from=instant - timedelta(hours=1),
+                                    valid_to=instant + timedelta(hours=1))
+            session.add(request)
+            session.flush()
+            request_id = request.id
+            alert_id = session.scalar(select(Alert.id).where(Alert.detection_id == UUID(event["event_id"])))
+        app = create_app()
+        self.addCleanup(app.extensions["db_engine"].dispose)
+        app.config["TESTING"] = True
+        app.extensions["redis"] = {session_key("test"): "1"}
+        client = app.test_client()
+        client.set_cookie(COOKIE, "test")
+        response = client.post(f"/api/v1/alerts/{alert_id}/decision",
+                               json={"action": "link", "request_id": request_id})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.publish(self.detections, "110:1", event)
+        self.await_commits()
+        with Session(self.engine) as session:
+            detection = session.get(Detection, UUID(event["event_id"]))
+            self.assertIsNone(detection.matched_request_id)
+            self.assertEqual(session.get(Alert, alert_id).status, "linked")
+            self.assertEqual(len(session.scalars(select(Alert).where(Alert.detection_id == detection.id)).all()), 1)
+            audit = session.scalars(select(AuditLog).where(AuditLog.entity_type == "alert",
+                                    AuditLog.entity_id == alert_id)).all()
+            self.assertEqual(len(audit), 1)
+            self.assertEqual(audit[0].details["request_id"], request_id)
+
     def test_events_and_replay(self):
         self.start_consumer()
         online = {"event_id": str(uuid4()), "node_id": 110, "camera_id": 1,

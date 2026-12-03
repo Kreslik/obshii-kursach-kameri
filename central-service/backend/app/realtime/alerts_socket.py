@@ -30,7 +30,8 @@ def init_alert_socket(app):
                     now = monotonic()
                     if event or now >= next_check or now >= next_sync:
                         # Проверяем исходящие данные, даже если срок фоновой проверки ещё не наступил.
-                        allowed = current_operator() is not None
+                        operator = current_operator()
+                        allowed = operator is not None and operator.role in ("dispatcher", "admin")
                         get_session().close()
                         if not allowed:
                             ws.close(reason=1008)

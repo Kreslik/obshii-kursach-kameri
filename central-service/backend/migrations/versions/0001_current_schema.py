@@ -13,7 +13,7 @@ depends_on = None
 
 user_role = pg.ENUM("dispatcher", "admin", "auditor", name="user_role", create_type=False)
 node_status = pg.ENUM("online", "offline", name="node_status", create_type=False)
-request_status = pg.ENUM("pending", "active", "closed", "rejected", name="request_status", create_type=False)
+request_status = pg.ENUM("awaiting_approval", "pending", "active", "closed", "rejected", name="request_status", create_type=False)
 alert_status = pg.ENUM("new", "confirmed", "false_positive", "linked", name="alert_status", create_type=False)
 
 

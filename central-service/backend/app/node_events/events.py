@@ -188,7 +188,7 @@ def store_event(
             detected_at=event.detected_time,
             person_count=event.people_count,
             confidence=event.confidence,
-            file=event.file,
+            file=event.file if event.file is not None else "",
         )
         .on_conflict_do_nothing(index_elements=[Detection.id])
         .returning(Detection)

@@ -32,10 +32,13 @@ function show(page, ...args) {
 function navigate() {
   if (!operator) return;
   const id = location.hash.slice(1);
-  const active = pages.has(id) && (id !== "admin" || operator.role === "admin") ? id : "dispatcher";
+  const allowed = operator.role === "auditor" ? ["reports", "audit"] :
+    (operator.role === "admin" ? ["dispatcher", "requests", "admin"] : ["dispatcher", "requests"]);
+  const active = allowed.includes(id) ? id : allowed[0];
+  if (id !== active) history.replaceState(null, "", "#" + active);
   nav.replaceChildren();
   for (const [key, page] of pages) {
-    if (key === "admin" && operator.role !== "admin") continue;
+    if (!allowed.includes(key)) continue;
     const link = document.createElement("a");
     link.href = "#" + key;
     link.textContent = page.title;
@@ -51,7 +54,7 @@ function setOperator(user) {
   document.body.classList.toggle("session-view", !user);
   nav.hidden = account.hidden = !user;
   document.querySelector("#operator").textContent = user?.name ?? "";
-  history.replaceState(null, "", user ? "#dispatcher" : location.pathname + location.search);
+  if (!user) history.replaceState(null, "", location.pathname + location.search);
   if (user) navigate();
   else show(login, setOperator);
 }
