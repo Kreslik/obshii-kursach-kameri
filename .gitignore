@@ -1,8 +1,14 @@
-# Виртуальное окружение
+# В корне репозитория оставляем только central-service и этот файл
+/*
+!/.gitignore
+!/central-service/
+
+# Внутри central-service отслеживаем все файлы
+!/central-service/**
+
+# Виртуальное окружение и кэш Python
 .venv/
 venv/
-
-# Кэш Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -11,9 +17,7 @@ __pycache__/
 *.sqlite3
 *.log
 
-# Секретные файлы
+# Секреты и локальные сертификаты
 .env
-
-# Игнорируем локальные сертификаты и ключи
 *.key
 *.crt

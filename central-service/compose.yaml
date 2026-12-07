@@ -125,7 +125,8 @@ services:
     volumes:
       - minio_data:/data
     ports:
-      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "0.0.0.0:${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "0.0.0.0:${MINIO_API_PORT:-9000}:9000"
 
 volumes:
   kafka_data:
